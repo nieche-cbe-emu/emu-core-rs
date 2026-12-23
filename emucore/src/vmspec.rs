@@ -1050,6 +1050,7 @@ static F_25: &[Field] = &[
     Field { off: 0x0020, name: "VmutStrcmpUcs2", sig: "VMINT32 (const VMUINT16 *, const VMUINT16 *)" },
     Field { off: 0x0024, name: "VmutStricmpUcs2", sig: "VMINT32 (const VMUINT16 *, const VMUINT16 *)" },
     Field { off: 0x0028, name: "VmutStrncmpUcs2", sig: "VMINT32 (const VMUINT16 *, const VMUINT16 *, const VMUINT32)" },
+    Field { off: 0x002c, name: "VmutExpandFormat", sig: "VMUINT16 *(VMUINT16 *, const char *, const char *)" },
 ];
 static F_26: &[Field] = &[
     Field { off: 0x0000, name: "VmISPServiceOpen", sig: "void ()" },

@@ -1,5 +1,6 @@
 
 use crate::machine::{Emu, Mach};
+use crate::mem::layout::{STACK_BASE, STACK_SIZE};
 use crate::runtime;
 
 pub mod off {
@@ -42,6 +43,7 @@ const METHODS: &[(u32, &str, crate::machine::ApiFn)] = &[
 ];
 
 pub const DP_SIZE_OLD: u32 = 0x4c;
+pub const DP_SIZE_STACK: u32 = 0x50;
 
 fn dp_size(uc: &Emu, pkg: u32) -> u32 {
     let rt = &uc.get_data().rt;
@@ -56,6 +58,10 @@ fn dp_size_for(uc: &Emu, pkg: u32) -> u32 {
     let rt = &uc.get_data().rt;
     if rt.gamelib_v3 {
         return DP_SIZE_OLD;
+    }
+
+    if (STACK_BASE..STACK_BASE + STACK_SIZE).contains(&pkg) {
+        return DP_SIZE_STACK;
     }
     let lo = pkg.wrapping_add(DP_SIZE_OLD);
     let w = &rt.ro_words;
@@ -105,11 +111,11 @@ pub fn init_df_datapackage(uc: &mut Emu) {
         }
     }
 
-    uc.write(pkg + off::SUB_PACKAGE_NUM, &0u16.to_le_bytes());
+    uc.w16(pkg + off::SUB_PACKAGE_NUM, 0);
     uc.get_data_mut().rt.dp_caps.insert(pkg, nsub);
     for &(o, name, f) in METHODS {
         if o < size {
-            if o == 0x44 && uc.get_data().rt.gamelib_v3 {
+            if o == 0x44 && (uc.get_data().rt.gamelib_v3 || size == DP_SIZE_STACK) {
                 reserve_full_path(uc, pkg + o);
             }
             runtime::install(uc, pkg + o, name, f);
@@ -266,7 +272,7 @@ fn materialize(uc: &mut Emu, pkg: u32, key: &str, ents: &[(String, Vec<u8>)]) ->
             v
         }
     };
-    uc.write(pkg + off::FILE_NUM, &(n as u16).to_le_bytes());
+    uc.w16(pkg + off::FILE_NUM, n as u16);
     uc.w32(pkg + off::FILE_NAME_TABLE, names_tbl);
     uc.w32(pkg + off::FILE_OFFSET_TABLE, offs_tbl);
     uc.w32(pkg + off::FILE_DATA, data_p);
@@ -386,7 +392,7 @@ fn attach_sub(uc: &mut Emu, pkg: u32, name: &str) {
     uc.write(sub + 1, &[index]);
     uc.w32(arr + 4 * i, sub);
     if i == n {
-        uc.write(pkg + off::SUB_PACKAGE_NUM, &((n + 1) as u16).to_le_bytes());
+        uc.w16(pkg + off::SUB_PACKAGE_NUM, (n + 1) as u16);
     }
     let Some((k, ents)) = sub_archive(uc, name) else { return };
     let nf = materialize(uc, sub, &format!("<sub>{k}"), &ents);
@@ -397,7 +403,7 @@ fn attach_sub(uc: &mut Emu, pkg: u32, name: &str) {
         .unwrap_or(0);
     for j in 0..nf {
         let id = ((index as u32) << 8) + j;
-        uc.write(ids + 2 * j, &(id as u16).to_le_bytes());
+        uc.w16(ids + 2 * j, id as u16);
     }
     uc.w32(sub + SUB_FILE_ID_TABLE, ids);
     set_pkg_entries(uc, sub, &ents);
@@ -719,7 +725,7 @@ pub fn sync_foreign(uc: &mut Emu) {
     uc.get_data_mut().rt.foreign_cur = None;
     let names = {
         let rt = &uc.get_data().rt;
-        if pkg == 0 || rt.packages.is_empty() || rt.pkg_entries.iter().any(|(k, _)| *k == pkg) {
+        if pkg == 0 || rt.pkg_entries.iter().any(|(k, _)| *k == pkg) {
             return;
         }
         if uc.r8(pkg + off::IS_LOADED) != 1 {
@@ -727,27 +733,47 @@ pub fn sync_foreign(uc: &mut Emu) {
         }
         let n = uc.r16(pkg + off::SUB_PACKAGE_NUM) as i16 as i32;
         let subs = uc.r32(pkg + off::SUB_DATA_PACKAGE);
-        if !(1..=64).contains(&n) || subs == 0 {
-            return;
-        }
         let mut names: Vec<String> = Vec::new();
-        for i in 0..n as u32 {
-            let q = uc.r32(subs + 4 * i);
-            if q == 0 {
-                continue;
+        if n == 0 {
+
+            let root = rt
+                .packages
+                .iter()
+                .find(|(k, _)| k.is_empty())
+                .map(|(_, a)| a)
+                .or(rt.res.as_ref())
+                .map(|a| a.entries.len())
+                .unwrap_or(0);
+            let nfile = uc.r16(pkg + off::FILE_NUM) as usize;
+            if nfile == 0
+                || nfile != root
+                || uc.r32(pkg + off::FILE_DATA) != 0
+                || uc.r32(pkg + off::FILE_NAME_TABLE) == 0
+            {
+                return;
             }
-            let np = uc.r32(q + off::PACKAGE_NAME);
-            let raw = uc.cstr(np, 256).unwrap_or_default();
-            let nm = latin1(&raw);
-            if !nm.is_empty() && !names.contains(&nm) {
-                names.push(nm);
+        } else {
+            if rt.packages.is_empty() || !(1..=64).contains(&n) || subs == 0 {
+                return;
+            }
+            for i in 0..n as u32 {
+                let q = uc.r32(subs + 4 * i);
+                if q == 0 {
+                    continue;
+                }
+                let np = uc.r32(q + off::PACKAGE_NAME);
+                let raw = uc.cstr(np, 256).unwrap_or_default();
+                let nm = latin1(&raw);
+                if !nm.is_empty() && !names.contains(&nm) {
+                    names.push(nm);
+                }
+            }
+            if names.is_empty() {
+                return;
             }
         }
         names
     };
-    if names.is_empty() {
-        return;
-    }
     let (key, ents) = pick_entries(uc, &names);
     if !uc.get_data().rt.foreign_shadow.contains_key(&key) {
         let blob: Vec<u8> = ents.iter().flat_map(|(_, d)| d.iter().copied()).collect();
@@ -839,6 +865,23 @@ pub fn df_res_by_id(uc: &mut Emu) {
     let n = entries_opt(uc, None).len() as u32;
     let p = if i < n { res_ptr(uc, i as usize) } else { 0 };
     uc.ret(p);
+}
+
+pub fn res_id_of_name(uc: &mut Emu, name: &str) -> Option<u32> {
+    sync_foreign(uc);
+    let i = res_index(uc, name)?;
+    Some(id_of(uc, uc.get_data().rt.datapackage, i))
+}
+
+pub fn entry_bytes_by_id(uc: &mut Emu, id: u32) -> Option<Vec<u8>> {
+    sync_foreign(uc);
+    let i = idx_of(uc, uc.get_data().rt.datapackage, id) as usize;
+    let name = entries_opt(uc, None).get(i)?.0.clone();
+    let data = entry_bytes_by_name(uc, &name)?;
+    if data.first() == Some(&2) {
+        return cbelib::lz::unpack_entry(&data);
+    }
+    Some(data)
 }
 
 pub fn res_ptr_by_name(uc: &Emu, name: &str) -> u32 {

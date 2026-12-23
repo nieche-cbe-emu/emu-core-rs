@@ -30,6 +30,41 @@ pub fn read_int(uc: &mut Emu) {
     uc.ret(v);
 }
 
+fn is_file(uc: &Emu, h: u32) -> bool {
+    uc.get_data().rt.vfs.handles.contains_key(&h)
+}
+
+pub fn file_read_short(uc: &mut Emu) {
+    let h = uc.arg(0);
+    if !is_file(uc, h) {
+        return read_short(uc);
+    }
+    let d = uc.get_data_mut().rt.vfs.read(h, 2);
+    let v = d.iter().enumerate().fold(0u32, |a, (k, b)| a | (*b as u32) << (8 * k));
+    uc.ret(v as u16 as i16 as i32 as u32);
+}
+
+pub fn file_read_int(uc: &mut Emu) {
+    let h = uc.arg(0);
+    if !is_file(uc, h) {
+        return read_int(uc);
+    }
+    let d = uc.get_data_mut().rt.vfs.read(h, 4);
+    let v = d.iter().enumerate().fold(0u32, |a, (k, b)| a | (*b as u32) << (8 * k));
+    uc.ret(v);
+}
+
+pub fn file_read_to_buffer(uc: &mut Emu) {
+    let (h, buf, n) = (uc.arg(0), uc.arg(1), uc.arg(2) as i32);
+    if buf != 0 && n > 0 {
+        let d = uc.get_data_mut().rt.vfs.read(h, n as usize);
+        if !d.is_empty() {
+            uc.write(buf, &d);
+        }
+    }
+    uc.ret(0);
+}
+
 pub fn write_short(uc: &mut Emu) {
     let (buf, ppos, v) = (uc.arg(0), uc.arg(1), uc.arg(2) & 0xFFFF);
     let pos = if ppos != 0 { uc.r32(ppos) } else { 0 };
@@ -65,21 +100,9 @@ pub fn font_height(uc: &mut Emu) {
 }
 
 pub fn get_memblock(uc: &mut Emu) {
-    let cur = uc.get_data().rt.dfblock;
-    if cur != 0 {
-        uc.ret(cur);
-        return;
-    }
-    let blk = uc
-        .get_data_mut()
-        .heap
-        .alloc(0x18, "MEMORY_BLOCK(DF)", false)
-        .unwrap_or(0);
-    if blk != 0 {
-        uc.setreg(0, blk);
-        uc.setreg(1, 0x40000);
-        crate::api::sysmisc::init_memory_block(uc);
-        uc.get_data_mut().rt.dfblock = blk;
+    let blk = crate::api::mem::gblock_ptr(uc);
+    if blk != 0 && uc.r32(blk + 8) == 0 {
+        crate::api::sysmisc::setup_memory_block(uc, blk, 0x40000);
     }
     uc.ret(blk);
 }
@@ -122,7 +145,7 @@ fn read_string_n(uc: &mut Emu, lenbytes: u32) {
         n = 0;
     }
     let s = if n != 0 {
-        uc.mem_read_as_vec((buf + pos + lenbytes) as u64, n as usize)
+        uc.read_guest(buf + pos + lenbytes, n as usize)
             .unwrap_or_default()
     } else {
         Vec::new()

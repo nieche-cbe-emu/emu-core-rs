@@ -148,7 +148,11 @@ pub fn screen_h(uc: &mut Emu) {
 
 pub fn screen_change(uc: &mut Emu) {
     let scr = uc.arg(0);
-    runtime::change_sub_screen(uc, scr);
+    if uc.get_data().rt.in_frame {
+        uc.get_data_mut().rt.next_sub_screen = scr;
+    } else {
+        runtime::change_sub_screen(uc, scr);
+    }
     uc.ret(0);
 }
 
@@ -230,5 +234,42 @@ fn mb_release(uc: &mut Emu) {
 
 pub fn enter_win_close(uc: &mut Emu) {
     uc.get_data_mut().rt.exit_requested = true;
+    uc.ret(0);
+}
+
+pub fn win_point_in_rect(uc: &mut Emu) {
+    let (p, a, b) = (uc.arg(0), uc.arg(1), uc.arg(2));
+    let lo = |v: u32| v as u16 as i16;
+    let hi = |v: u32| (v >> 16) as u16 as i16;
+    let r = lo(p) >= lo(a) && lo(p) <= lo(b) && hi(p) >= hi(a) && hi(p) <= hi(b);
+    uc.ret(u32::from(r));
+}
+
+pub fn srand(uc: &mut Emu) {
+    let seed = uc.arg(0);
+    uc.get_data_mut().rt.rand_state = seed;
+    uc.ret(0);
+}
+
+pub fn sys_handler(uc: &mut Emu) {
+    uc.ret(0);
+}
+
+pub fn dmenu_mode_version(uc: &mut Emu) {
+    let (s, v) = (uc.arg(0), uc.arg(1));
+    if s != 0 {
+        uc.write(s, &[0]);
+    }
+    if v != 0 {
+        uc.w16(v, 0);
+    }
+    uc.ret(0);
+}
+
+pub fn default_login_info(uc: &mut Emu) {
+    let p = uc.arg(0);
+    if p != 0 {
+        uc.write(p, &[0u8; 33]);
+    }
     uc.ret(0);
 }

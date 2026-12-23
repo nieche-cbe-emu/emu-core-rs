@@ -31,6 +31,14 @@ pub enum Event {
     Exit,
 
     Log(String),
+
+    Input {
+        title: String,
+        text: String,
+        max: u32,
+        kind: u8,
+        password: bool,
+    },
 }
 
 impl Event {
@@ -46,6 +54,11 @@ impl Event {
             }
             Event::Exit => "{\"kind\":\"exit\",\"why\":\"module\"}".to_string(),
             Event::Log(t) => format!("{{\"kind\":\"log\",\"text\":{}}}", json_str(t)),
+            Event::Input { title, text, max, kind, password } => format!(
+                "{{\"kind\":\"input\",\"title\":{},\"text\":{},\"max\":{max},\"type\":{kind},\"password\":{password}}}",
+                json_str(title),
+                json_str(text)
+            ),
         }
     }
 }
@@ -174,6 +187,13 @@ impl Session {
     pub fn set_keys(&mut self, mask: u32) {
         self.latched |= mask & !self.keys;
         self.keys = mask;
+    }
+
+    pub fn input_reply(&mut self, text: Option<&str>) -> bool {
+
+        self.latched = 0;
+        self.touch_queue.clear();
+        crate::api::input::reply(&mut self.uc, text)
     }
 
     pub fn set_touch(&mut self, x: i32, y: i32, state: Touch) {
@@ -334,6 +354,10 @@ impl Session {
         if !self.booted {
             return gfx::raw565(&self.uc);
         }
+        if self.uc.get_data().rt.input.is_some() {
+            self.drain();
+            return gfx::raw565(&self.uc);
+        }
         self.apply_input(now);
         let (event, data) = self.key_event();
         self.cheat.apply_locks(&mut self.uc);
@@ -358,6 +382,18 @@ impl Session {
         if self.uc.get_data().rt.exit_requested && self.alive {
             self.events.push(Event::Exit);
             self.alive = false;
+        }
+        let rt = &mut self.uc.get_data_mut().rt;
+        if std::mem::take(&mut rt.input_new) {
+            if let Some(r) = rt.input.clone() {
+                self.events.push(Event::Input {
+                    title: r.title,
+                    text: r.text,
+                    max: r.max,
+                    kind: r.kind,
+                    password: r.password,
+                });
+            }
         }
         let logs = &self.uc.get_data().rt.logs;
         if logs.len() > self.nlog {

@@ -119,6 +119,17 @@ fn build_with_cmake() {
         config.define("UNICORN_LOGGING", "ON");
     }
 
+    let target = env::var("TARGET").unwrap_or_default();
+    if target.contains("android") {
+        if target.contains("aarch64") {
+            config.define("ANDROID_ABI", "arm64-v8a");
+            config.define("CMAKE_SYSTEM_PROCESSOR", "aarch64");
+        } else if target.contains("arm") {
+            config.define("ANDROID_ABI", "armeabi-v7a");
+            config.define("CMAKE_SYSTEM_PROCESSOR", "arm");
+        }
+    }
+
     let dst = config
         .define("UNICORN_BUILD_TESTS", "OFF")
         .define("UNICORN_INSTALL", "ON")
@@ -334,7 +345,7 @@ fn generate_bindings() {
         "uc_control_type",
     ];
 
-    let bindings = bindgen::Builder::default()
+    let mut builder = bindgen::Builder::default()
         .header(HEADER_PATH)
         .layout_tests(false)
         .allowlist_type("^uc.*")
@@ -346,7 +357,15 @@ fn generate_bindings() {
         .bitfield_enum(bitflag_enums.join("|"))
         .derive_ord(true)
         .derive_eq(true)
-        .use_core()
+        .use_core();
+
+    if std::path::Path::new("/usr/include/x86_64-linux-gnu").exists() {
+        builder = builder
+            .clang_arg("--target=x86_64-unknown-linux-gnu")
+            .clang_arg("-I/usr/include/x86_64-linux-gnu");
+    }
+
+    let bindings = builder
         .generate()
         .expect("Failed to generate bindings");
 

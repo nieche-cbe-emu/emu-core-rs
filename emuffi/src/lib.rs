@@ -125,6 +125,11 @@ pub unsafe extern "C" fn nieche_soft_key(s: *mut Session, side: i32) {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn nieche_input_reply(s: *mut Session, text: *const c_char) -> i32 {
+    with(s, |ss| i32::from(ss.input_reply(to_str(text))), 0)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn nieche_nonblank(s: *mut Session) -> u32 {
     with(s, |ss| ss.nonblank(), 0)
 }

@@ -82,6 +82,7 @@ def _bind(lib):
         ("nieche_set_keys", [p, c.c_uint32], None),
         ("nieche_set_touch", [p, c.c_int32, c.c_int32, c.c_int32], None),
         ("nieche_soft_key", [p, c.c_int32], None),
+        ("nieche_input_reply", [p, c.c_char_p], c.c_int32),
         ("nieche_nonblank", [p], c.c_uint32),
         ("nieche_screens", [p], c.c_uint32),
         ("nieche_name", [p, u8p, sz], sz),
@@ -147,6 +148,10 @@ class NiecheSession:
     def soft_key(self, side, pressed=True):
         if pressed:
             self.lib.nieche_soft_key(self.h, 1 if side == "right" else 0)
+
+    def input_reply(self, text):
+        t = None if text is None else str(text).replace("\0", "").encode("utf-8")
+        return self.lib.nieche_input_reply(self.h, t) == 1
 
     def step(self):
 

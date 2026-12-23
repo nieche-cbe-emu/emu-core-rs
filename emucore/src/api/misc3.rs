@@ -88,17 +88,12 @@ pub fn create_image(uc: &mut Emu) {
     let out = uc.arg(1);
     let data = {
         let rt = &uc.get_data().rt;
-        let a = rt.icons.as_ref().or(rt.res.as_ref());
-        let pick = a.and_then(|a| a.entries.get(rid)).map(|e| e.data.clone());
 
-        match pick {
-            Some(d) => Some(d),
-            None => rt
-                .res
-                .as_ref()
-                .and_then(|a| a.entries.get(rid))
-                .map(|e| e.data.clone()),
-        }
+        rt.res
+            .as_ref()
+            .or(rt.icons.as_ref())
+            .and_then(|a| a.entries.get(rid))
+            .map(|e| e.data.clone())
     };
     let Some(d) = data else {
         uc.ret(0);

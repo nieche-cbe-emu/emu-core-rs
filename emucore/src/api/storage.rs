@@ -30,22 +30,24 @@ fn save_path(module: &str, name: &str) -> PathBuf {
 }
 
 pub fn storage_date(uc: &mut Emu) {
-    let raw = uc.cstr(uc.arg(0), 256).unwrap_or_else(|| b"save".to_vec());
+    let (name, buf, n, write) = (uc.arg(0), uc.arg(1), uc.arg(2), uc.arg(3) == 0);
+    let r = storage_io(uc, name, buf, n, write);
+    uc.ret(r);
+}
+
+pub fn storage_io(uc: &mut Emu, name: u32, buf: u32, n: u32, write: bool) -> u32 {
+    let raw = uc.cstr(name, 256).unwrap_or_else(|| b"save".to_vec());
     let name = String::from_utf8_lossy(&raw).to_string();
-    let (buf, n) = (uc.arg(1), uc.arg(2));
-    let write = uc.arg(3) == 0;
     let module = uc.get_data().rt.module_name.clone();
     let path = save_path(&module, &name);
 
     if write {
 
         if n == 0 {
-            uc.ret(0);
-            return;
+            return 0;
         }
-        let Ok(data) = uc.mem_read_as_vec(buf as u64, n as usize) else {
-            uc.ret(0);
-            return;
+        let Ok(data) = uc.read_guest(buf, n as usize) else {
+            return 0;
         };
         if let Some(d) = path.parent() {
             let _ = std::fs::create_dir_all(d);
@@ -60,8 +62,7 @@ pub fn storage_date(uc: &mut Emu) {
                 f.seek(SeekFrom::Start(0))?;
                 f.write_all(&data)
             });
-        uc.ret(u32::from(r.is_ok()));
-        return;
+        return u32::from(r.is_ok());
     }
 
     let mut d = Vec::new();
@@ -75,7 +76,7 @@ pub fn storage_date(uc: &mut Emu) {
         uc.write(buf, &v);
     }
 
-    uc.ret(u32::from(ok && !d.is_empty()));
+    u32::from(ok && !d.is_empty())
 }
 
 const NV_SIZE: usize = 10240;
@@ -127,7 +128,7 @@ pub fn nv_write_at(uc: &mut Emu, off: u32, buf: u32, n: u32, okp: u32) -> u32 {
     if buf != 0 && off + n <= NV_SIZE {
         let path = nv_path(uc);
         let mut blob = nv_blob(&path).unwrap_or_else(|| vec![0; NV_SIZE]);
-        if let Ok(data) = uc.mem_read_as_vec(buf as u64, n) {
+        if let Ok(data) = uc.read_guest(buf, n) {
             blob[off..off + n].copy_from_slice(&data);
             if let Some(d) = path.parent() {
                 let _ = std::fs::create_dir_all(d);

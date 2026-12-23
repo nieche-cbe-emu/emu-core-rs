@@ -306,6 +306,20 @@ fn detect_endian(d: &[u8]) -> Endian {
     }
     let le = count_fixed(d, &[0x1E, 0xFF, 0x2F, 0xE1]) + count_push(d, false);
     let be = count_fixed(d, &[0xE1, 0x2F, 0xFF, 0x1E]) + count_push(d, true);
+    if le != be {
+        return if le > be { Endian::Le } else { Endian::Be };
+    }
+
+    let (mut le, mut be) = (0usize, 0usize);
+    for w in d.windows(2) {
+        match (w[0], w[1]) {
+            (0x70, 0x47) => le += 1,
+            (0x47, 0x70) => be += 1,
+            (0x10 | 0x30 | 0x70 | 0x80 | 0xF0 | 0xF8, 0xB5) => le += 1,
+            (0xB5, 0x10 | 0x30 | 0x70 | 0x80 | 0xF0 | 0xF8) => be += 1,
+            _ => {}
+        }
+    }
     if le >= be {
         Endian::Le
     } else {
@@ -337,6 +351,10 @@ pub struct CbeModule {
     pub packages: Vec<(String, ResArchive)>,
 
     pub res_off: u32,
+
+    pub screen: (u32, u32),
+
+    pub screen_fixed: bool,
 }
 
 impl fmt::Debug for CbeModule {
@@ -431,6 +449,14 @@ pub fn load_bytes(path: &str, d: Vec<u8>) -> Result<CbeModule> {
         .to_vec();
     let icons = parse_res(&d, ico_off, ico_sz, false).unwrap_or(None);
     let endian = detect_endian(&d);
+    let foot = &d[d.len() - FOOTER_LEN..];
+    let screen = match (foot[21], foot[22]) {
+        (0x0E, 8) => (320, 480),
+        (2, 1) => (240, 320),
+        (2, 2) => (176, 220),
+        _ => (240, 400),
+    };
+    let screen_fixed = foot[21] == 2 && matches!(foot[22], 1 | 2);
 
     Ok(CbeModule {
         path: path.to_string(),
@@ -451,5 +477,7 @@ pub fn load_bytes(path: &str, d: Vec<u8>) -> Result<CbeModule> {
         res,
         packages,
         res_off: res_off as u32,
+        screen,
+        screen_fixed,
     })
 }

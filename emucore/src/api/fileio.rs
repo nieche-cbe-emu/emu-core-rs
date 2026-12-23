@@ -4,6 +4,12 @@ use crate::vfs::OPEN_FAIL;
 
 pub const COOLBAR_DIR: &str = ".system/MB_MSTAR_WQVGA";
 
+pub const COOLBAR_DIR_QVGA: &str = "CoolBar_H_QVGA";
+
+pub fn coolbar_dir_of(uc: &Emu) -> &'static str {
+    if uc.get_data().fixed_base { COOLBAR_DIR_QVGA } else { COOLBAR_DIR }
+}
+
 pub fn wstr(uc: &Emu, addr: u32, maxlen: usize) -> String {
     if addr == 0 {
         return String::new();
@@ -87,7 +93,7 @@ pub fn file_read(uc: &mut Emu) {
 
 pub fn file_write(uc: &mut Emu) {
     let (buf, n, h) = (uc.arg(0), uc.arg(1), uc.arg(2));
-    let Ok(data) = uc.mem_read_as_vec(buf as u64, n as usize) else {
+    let Ok(data) = uc.read_guest(buf, n as usize) else {
         uc.ret(0);
         return;
     };
@@ -115,7 +121,8 @@ pub fn file_mkdir(uc: &mut Emu) {
 
 pub fn coolbar_dir(uc: &mut Emu) {
     let out = uc.arg(0);
-    let n = wwrite(uc, out, COOLBAR_DIR);
+    let dir = coolbar_dir_of(uc);
+    let n = wwrite(uc, out, dir);
     uc.ret(n * 2);
 }
 

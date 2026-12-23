@@ -100,59 +100,116 @@ pub fn draw_string_ex(uc: &mut Emu) {
     uc.ret(0);
 }
 
+fn clip_align(uc: &mut Emu, mut s: Vec<u8>, align: u32, color: u16) {
+    if uc.arg(0) == 0 {
+        uc.ret(0);
+        return;
+    }
+    s.truncate(128);
+    let (mut x, y, w) = (s16(uc.arg(1)), s16(uc.arg(2)), (uc.arg(3) & 0xFFFF) as i32);
+    let mut sw = text_width(uc, &s) as i32;
+    if sw < w {
+        x += match align {
+            1 => (w - sw) / 2,
+            2 => w - sw,
+            _ => 0,
+        };
+    }
+    while sw > w && !s.is_empty() {
+        let n = if s[s.len() - 1] >= 0x80 { 2 } else { 1 };
+        s.truncate(s.len().saturating_sub(n));
+        sw = text_width(uc, &s) as i32;
+    }
+    draw_text(uc, &s, x, y, color, 0);
+    uc.ret(1);
+}
+
 pub fn draw_string_clip(uc: &mut Emu) {
     let s = uc.cstr(uc.arg(0), 512).unwrap_or_default();
-    let (x, y, c) = (s16(uc.arg(1)), s16(uc.arg(2)), uc.arg(3) as u16);
-    draw_text(uc, &s, x, y, c, 0);
+    let c = uc.arg(4) as u16;
+    clip_align(uc, s, 0, c);
+}
+
+pub fn draw_string_clip_align(uc: &mut Emu) {
+    let s = uc.cstr(uc.arg(0), 512).unwrap_or_default();
+    let (a, c) = (uc.arg(4) & 0xFF, uc.arg(5) as u16);
+    clip_align(uc, s, a, c);
+}
+
+fn ucs2_arg(uc: &mut Emu, i: u32) -> Vec<u8> {
+    let p = uc.arg(i);
+    if p == 0 { Vec::new() } else { super::fileio::ucs2_bytes(uc, p) }
+}
+
+pub fn draw_ucs2_string_clip(uc: &mut Emu) {
+    let s = ucs2_arg(uc, 0);
+    let c = uc.arg(4) as u16;
+    clip_align(uc, s, 0, c);
+}
+
+pub fn draw_ucs2_string_clip_align(uc: &mut Emu) {
+    let s = ucs2_arg(uc, 0);
+    let (a, c) = (uc.arg(4) & 0xFF, uc.arg(5) as u16);
+    clip_align(uc, s, a, c);
+}
+
+pub fn draw_ucs2_string_ex(uc: &mut Emu) {
+    let img = uc.arg(0);
+    let s = ucs2_arg(uc, 1);
+    let (x, y, c) = (s16(uc.arg(2)), s16(uc.arg(3)), uc.arg(4) as u16);
+    draw_text(uc, &s, x, y, c, img);
     uc.ret(0);
 }
 
 pub fn draw_string_rect(uc: &mut Emu) {
-    let s = uc.cstr(uc.arg(0), 512).unwrap_or_default();
-    draw_string_rect_with(uc, s);
+    let s = uc.cstr(uc.arg(0), 0x800).unwrap_or_default();
+    string_rect(uc, &s, false);
 }
 
 pub fn draw_ucs2_string_rect(uc: &mut Emu) {
-    let s = super::fileio::ucs2_bytes(uc, uc.arg(0));
-    draw_string_rect_with(uc, s);
+    let s = ucs2_arg(uc, 0);
+    string_rect(uc, &s, true);
 }
 
-fn draw_string_rect_with(uc: &mut Emu, s: Vec<u8>) {
-    let (x, y) = (uc.arg(1) as i32, uc.arg(2) as i32);
-    let (w, h) = (uc.arg(3) as i32, uc.arg(4) as i32);
+fn string_rect(uc: &mut Emu, s: &[u8], wide: bool) {
+    let (x, y) = (s16(uc.arg(1)), s16(uc.arg(2)));
+    let (w, h) = ((uc.arg(3) & 0xFFFF) as i32, (uc.arg(4) & 0xFFFF) as i32);
     let color = uc.arg(5) as u16;
-    let lh = uc.get_data().rt.font.hh as i32 + 2;
-
-    let mut lines = 0i32;
-    let mut cur: Vec<u8> = Vec::new();
-    let mut cw = 0i32;
+    let fh = uc.get_data().rt.font.hh as i32;
+    let (mut used, mut top, mut cw) = (0u32, 0i32, 0i32);
+    let mut line: Vec<u8> = Vec::new();
     let mut i = 0usize;
     while i < s.len() {
-        let two = s[i] >= 0x80 && i + 1 < s.len();
-        let piece: Vec<u8> = if two {
-            s[i..i + 2].to_vec()
-        } else {
-            s[i..i + 1].to_vec()
-        };
-        let pw = text_width(uc, &piece) as i32;
-        if w != 0 && cw + pw > w && !cur.is_empty() {
-            if h != 0 && (lines + 1) * lh > h {
-                break;
+        let n = if s[i] >= 0x80 && i + 1 < s.len() { 2 } else { 1 };
+        let step = if wide { 1 } else { n as u32 };
+        let brk = matches!(s[i], 13 | 10) || (!wide && s[i] == 9);
+        if !brk {
+            let pw = text_width(uc, &s[i..i + n]) as i32;
+
+            if cw + pw < w || line.is_empty() {
+                line.extend_from_slice(&s[i..i + n]);
+                cw += pw;
+                i += n;
+                used += step;
+                continue;
             }
-            draw_text(uc, &cur, x, y + lines * lh, color, 0);
-            lines += 1;
-            cur.clear();
-            cw = 0;
+        } else {
+            i += n;
+            used += step;
         }
-        i += piece.len();
-        cur.extend_from_slice(&piece);
-        cw += pw;
+        if !line.is_empty() {
+            draw_text(uc, &line, x, y + top, color, 0);
+            line.clear();
+            cw = 0;
+            top += fh + 4;
+            if fh + top > h {
+                uc.ret(used);
+                return;
+            }
+        }
     }
-    if !(h != 0 && (lines + 1) * lh > h) && !cur.is_empty() {
-        draw_text(uc, &cur, x, y + lines * lh, color, 0);
-        lines += 1;
+    if !line.is_empty() && fh + top <= h {
+        draw_text(uc, &line, x, y + top, color, 0);
     }
-    let full = text_width(uc, &s) as i32;
-    let cap = if w != 0 { w } else { 0xFFFF };
-    uc.ret(((lines as u32) << 16) | (full.min(cap) as u32 & 0xFFFF));
+    uc.ret(used);
 }

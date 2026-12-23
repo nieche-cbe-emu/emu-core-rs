@@ -21,6 +21,7 @@ enum Cmd {
     Touch(i32, i32, Touch),
     Soft(String),
     Fps(u32),
+    Input(Option<String>),
     Quit,
 }
 
@@ -30,7 +31,34 @@ fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     Some(rest.strip_prefix(':')?.trim_start())
 }
 
+fn unquote(v: &str) -> Option<String> {
+    let mut it = v.strip_prefix('"')?.chars();
+    let hex = |it: &mut std::str::Chars| -> Option<u32> {
+        let h: String = it.by_ref().take(4).collect();
+        u32::from_str_radix(&h, 16).ok()
+    };
+    let mut out = String::new();
+    loop {
+        match it.next()? {
+            '"' => return Some(out),
+            '\\' => match it.next()? {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'b' | 'f' => {}
+
+                'u' => out.extend(char::from_u32(hex(&mut it)?)),
+                c => out.push(c),
+            },
+            c => out.push(c),
+        }
+    }
+}
+
 fn parse(line: &str) -> Option<Cmd> {
+    if let Some(v) = field(line, "input") {
+        return Some(Cmd::Input(unquote(v)));
+    }
     if let Some(v) = field(line, "quit") {
         if v.starts_with("true") {
             return Some(Cmd::Quit);
@@ -122,6 +150,9 @@ fn main() {
                 Cmd::Keys(m) => sess.set_keys(m),
                 Cmd::Touch(x, y, t) => sess.set_touch(x, y, t),
                 Cmd::Soft(s) => sess.soft_key(&s, true),
+                Cmd::Input(t) => {
+                    sess.input_reply(t.as_deref());
+                }
             }
         }
         if !running {
@@ -140,6 +171,7 @@ fn main() {
             let r = match &e {
                 Event::Audio(_) => emit(b"AUD0", e.to_json().as_bytes(), &[]),
                 Event::Log(t) => emit(b"LOG0", t.as_bytes(), &[]),
+                Event::Input { .. } => emit(b"INP0", e.to_json().as_bytes(), &[]),
                 Event::Exit => {
                     bye = true;
                     emit(b"EXT0", b"module", &[])

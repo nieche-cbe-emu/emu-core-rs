@@ -4,8 +4,13 @@ use crate::gfx;
 use crate::machine::{ApiFn, Emu, Mach};
 use crate::runtime::{self, Co};
 
-const SCREEN_W: i32 = 240;
-const SCREEN_H: i32 = 400;
+fn sw(uc: &Emu) -> i32 {
+    uc.get_data().rt.gfx.w as i32
+}
+
+fn sh(uc: &Emu) -> i32 {
+    uc.get_data().rt.gfx.h as i32
+}
 
 fn s16(v: i32) -> i32 {
     v as i16 as i32
@@ -145,6 +150,12 @@ fn clipped_blit(
     gfx::blit(uc, src, dst, dx, dy, Some(w), Some(h), sx, sy, alpha);
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn blit_to_screen(uc: &mut Emu, src: u32, sx: i32, sy: i32, w: i32, h: i32, dx: i32, dy: i32, alpha: bool) {
+    let screen = uc.get_data().rt.gfx.img;
+    clipped_blit(uc, screen, src, sx, sy, w, h, dx, dy, alpha);
+}
+
 fn blit8(uc: &mut Emu, alpha: bool) {
     let (dst, src) = (uc.arg(0), uc.arg(1));
     let (sx, sy, w, h, dx, dy) = (a16(uc, 2), a16(uc, 3), a16(uc, 4), a16(uc, 5), a16(uc, 6), a16(uc, 7));
@@ -179,7 +190,7 @@ pub fn draw_img_clip_alpha(uc: &mut Emu) {
 fn full_screen(uc: &mut Emu, img: u32) {
     let (w, h) = gfx::img_wh(uc, img);
     let (w, h) = (s16(w as i32), s16(h as i32));
-    let (cw, ch) = (w.min(SCREEN_W).max(0), h.min(SCREEN_H).max(0));
+    let (cw, ch) = (w.min(sw(uc)).max(0), h.min(sh(uc)).max(0));
     uc.get_data_mut().rt.oldlib_clip = [0, 0, cw, ch];
     let n = (2 * cw * ch) as usize;
     if n != 0 {
@@ -205,7 +216,7 @@ pub fn get_lcd_buffer(uc: &mut Emu) {
 pub fn fill_rect(uc: &mut Emu) {
     let (x, y, w, h) = (a16(uc, 1), a16(uc, 2), a16(uc, 3), a16(uc, 4));
     let color = uc.arg(5) as u16;
-    if x <= SCREEN_W && y <= SCREEN_H && x + w >= 0 && y + h >= 0 {
+    if x <= sw(uc) && y <= sh(uc) && x + w >= 0 && y + h >= 0 {
         let (r, b) = (s16(x + w - 1), s16(y + h - 1));
         if r > x && b > y {
             let (l, t) = (x & 0xFFFF, y & 0xFFFF);
@@ -223,7 +234,7 @@ fn line_ex(uc: &mut Emu, img: u32, mut x1: i32, mut y1: i32, mut x2: i32, mut y2
     let (base, stride) = if img != 0 {
         (uc.r32(img), s16(gfx::img_wh(uc, img).0 as i32))
     } else {
-        (uc.get_data().rt.gfx.buf, SCREEN_W)
+        (uc.get_data().rt.gfx.buf, sw(uc))
     };
     let [x0c, y0c, x1c, y1c] = uc.get_data().rt.oldlib_clip;
     if x1 > x2 {
@@ -423,7 +434,7 @@ fn pic_set_target(uc: &mut Emu) {
         let (w, h) = gfx::img_wh(uc, img);
         (s16(w as i32), s16(h as i32))
     } else {
-        (SCREEN_W, SCREEN_H)
+        (sw(uc), sh(uc))
     };
     check_clip_to(uc, s16(w), s16(h));
     uc.ret(w as u32 & 0xFFFF);
@@ -436,6 +447,10 @@ pub fn init_repaint_panel(uc: &mut Emu) {
     let (xy, wh, ud_logic, ud_paint, n) = (uc.arg(1), uc.arg(2), uc.arg(3), uc.arg(4), uc.arg(5));
     init_panel(uc, p, xy, wh, ud_logic, ud_paint, n);
     uc.ret(0);
+}
+
+fn panel_tail(uc: &Emu) -> u32 {
+    if uc.get_data().rt.gamelib_v3 { 8 } else { 0 }
 }
 
 fn init_panel(uc: &mut Emu, p: u32, xy: u32, wh: u32, ud_logic: u32, ud_paint: u32, n: u32) {
@@ -451,14 +466,12 @@ fn init_panel(uc: &mut Emu, p: u32, xy: u32, wh: u32, ud_logic: u32, ud_paint: u
     uc.w32(p + 28, wh);
     uc.w32(p + 16, ud_logic);
     uc.w32(p + 20, ud_paint);
-    let slots: [(u32, &'static str, ApiFn); 7] = [
+    let slots: [(u32, &'static str, ApiFn); 5] = [
         (40, "DF_Windows+0x28", panel_add_child),
         (44, "DF_Windows.nullLogic", noop),
-        (64, "DF_Windows.nullEvent", noop),
         (48, "DF_Windows.nullPaint", noop),
         (56, "DF_Windows+0x38", panel_repaint),
         (52, "DF_Windows+0x34", panel_update),
-        (68, "DF_Windows+0x44", panel_event),
     ];
     for (off, name, f) in slots {
         let t = runtime::method(uc, name, f);
@@ -507,7 +520,7 @@ fn add_dirty(uc: &mut Emu, p: u32, rect: u32) {
 fn invalidate(uc: &mut Emu, mut p: u32, kind: u32, rect: u32) {
     loop {
         let (mut x, mut y, mut w, mut h) = (rs16(uc, rect), rs16(uc, rect + 2), rs16(uc, rect + 4), rs16(uc, rect + 6));
-        if x + w < 0 || x > SCREEN_W || y + h < 0 || y > SCREEN_H {
+        if x + w < 0 || x > sw(uc) || y + h < 0 || y > sh(uc) {
             x = 0;
             y = 0;
             w = 0;
@@ -517,11 +530,11 @@ fn invalidate(uc: &mut Emu, mut p: u32, kind: u32, rect: u32) {
             w = s16(w + x);
             x = 0;
         }
-        if x + w > SCREEN_W {
-            w = SCREEN_W - x;
+        if x + w > sw(uc) {
+            w = sw(uc) - x;
         }
-        if y + h > SCREEN_H {
-            h = SCREEN_H - y;
+        if y + h > sh(uc) {
+            h = sh(uc) - y;
         }
         for (i, v) in [x, y, w, h].into_iter().enumerate() {
             w16(uc, rect + 2 * i as u32, v);
@@ -596,13 +609,6 @@ fn panel_repaint(uc: &mut Emu) {
     runtime::cocall(uc, co);
 }
 
-fn panel_event(uc: &mut Emu) {
-    let (p, a, b) = (uc.arg(0), uc.arg(1), uc.arg(2));
-    let (f, ud) = (uc.r32(p + 64), uc.r32(p + 16));
-    let co = Co::Call(f, vec![ud], Box::new(move |uc, _| then_children(uc, p, 68, vec![a, b])));
-    runtime::cocall(uc, co);
-}
-
 fn cdiv(a: i32, b: i32) -> i32 {
     if b == 0 {
         0
@@ -667,7 +673,9 @@ fn pic_load(uc: &mut Emu) {
 }
 
 fn pic_load_name(uc: &mut Emu, lib: u32, name: &str) -> i32 {
-    let rid = crate::api::dfpkg::res_index(uc, name).map(|i| i as i32).unwrap_or(-1);
+    let idx = crate::api::dfpkg::res_index(uc, name).unwrap_or(0);
+
+    let rid = crate::api::dfpkg::res_id_of_name(uc, name).map(|i| s16(i as i32)).unwrap_or(-1);
     let (n, cap) = (rs16(uc, lib + 20), rs16(uc, lib + 8));
     if rid < 0 || n >= cap {
         return -1;
@@ -682,7 +690,7 @@ fn pic_load_name(uc: &mut Emu, lib: u32, name: &str) -> i32 {
     let img = alloc(uc, hn, "piclib_img");
     let slot = (uc.r32(lib + 16) as i64 + 4 * n as i64) as u32;
     uc.w32(slot, img);
-    let q = crate::api::dfpkg::res_ptr(uc, rid as usize);
+    let q = crate::api::dfpkg::res_ptr(uc, idx);
     uc.setreg(0, q);
     uc.setreg(1, img);
     crate::api::gfx_api::img_from_stream(uc);
@@ -745,7 +753,7 @@ fn bounded(uc: &Emu, p: u32, n: i32) -> Vec<u8> {
     if n == 0 || p == 0 {
         return Vec::new();
     }
-    let raw = uc.mem_read_as_vec(p as u64, n).unwrap_or_default();
+    let raw = uc.read_guest(p, n).unwrap_or_default();
     match raw.iter().position(|&c| c == 0) {
         Some(z) => raw[..z].to_vec(),
         None => raw,
@@ -1348,6 +1356,10 @@ fn actor_frame(uc: &Emu, a: u32) -> u32 {
 }
 
 fn actor_draw_from(uc: &mut Emu, a: u32, ox: i32, oy: i32, i: i32) -> Co {
+    let head = uc.r32(a + 12);
+    if head == 0 || uc.r32(head + 16) == 0 || uc.r32(head + 12) == 0 {
+        return Co::Done(0);
+    }
     let fr = actor_frame(uc, a);
     if rs16(uc, fr + 2) > i {
         let part = uc.r32(fr + 4) + 10 * i as u32;
@@ -1540,14 +1552,22 @@ pub fn init_df_map(uc: &mut Emu) {
     let (m, xy, wh, lib) = (uc.arg(0), uc.arg(1), uc.arg(2), uc.arg(3));
     let sp = uc.reg_read(unicorn_engine::RegisterARM::SP).unwrap_or(0) as u32;
     let (name_p, n) = (uc.r32(sp), uc.r32(sp + 4));
+    let raw = uc.cstr(name_p, 256).unwrap_or_default();
+    let name: String = raw.iter().map(|&c| c as char).collect();
+    map_init(uc, m, xy, wh, lib, &name, n);
+    uc.ret(0);
+}
+
+fn map_init(uc: &mut Emu, m: u32, xy: u32, wh: u32, lib: u32, name: &str, n: u32) {
     let methods: [(u32, &'static str, ApiFn); 3] = [
         (0x70, "DF_Map+0x70", map_reload),
         (0x74, "DF_Map+0x74", map_set_view),
         (0x78, "DF_Map+0x78", map_move_view),
     ];
+    let tail = panel_tail(uc);
     for (off, name, f) in methods {
         let t = runtime::method(uc, name, f);
-        uc.w32(m + off, t);
+        uc.w32(m + off - tail, t);
     }
     uc.w32(m + 0x24, lib);
     init_panel(uc, m + 0x28, xy, wh, m, m, n);
@@ -1555,10 +1575,7 @@ pub fn init_df_map(uc: &mut Emu) {
     uc.w32(m + 0x58, t);
     w16(uc, m + 0x20, 0);
     w16(uc, m + 0x22, 0);
-    let raw = uc.cstr(name_p, 256).unwrap_or_default();
-    let name: String = raw.iter().map(|&c| c as char).collect();
-    map_load(uc, m, &name);
-    uc.ret(0);
+    map_load(uc, m, name);
 }
 
 fn map_load(uc: &mut Emu, m: u32, name: &str) {
@@ -1602,7 +1619,11 @@ fn map_load(uc: &mut Emu, m: u32, name: &str) {
     let rows = if th != 0 { cdiv(ph, th) } else { 0 };
     uc.w32(m + 0x10, cols as u32);
     uc.w32(m + 0x14, rows as u32);
-    let table = alloc(uc, 4 * cols.max(0) as u32, "map_cols");
+
+    let pad = alloc(uc, 4 * (rows.max(0) as u32 + 2), "map_pad_col") + 4;
+    let table = alloc(uc, 4 * (cols.max(0) as u32 + 2), "map_cols") + 4;
+    uc.w32(table - 4, pad);
+    uc.w32(table + 4 * cols.max(0) as u32, pad);
     uc.w32(m + 0x18, table);
     for c in 0..cols.max(0) as u32 {
         let col = alloc(uc, 4 * rows.max(0) as u32, "map_cells");
@@ -1653,7 +1674,7 @@ fn map_draw(uc: &mut Emu) {
     let cols = uc.r32(m + 16) as i32;
     let rows = uc.r32(m + 20) as i32;
     if tw > 0 && th > 0 {
-        let (ox, oy, w, h) = (0, 0, SCREEN_W, SCREEN_H);
+        let (ox, oy, w, h) = (0, 0, sw(uc), sh(uc));
         let lib = uc.r32(m + 0x24);
         let ids = uc.r32(m + 0x1c);
         let c0 = cdiv(vx + ox, tw).max(0);
@@ -1691,4 +1712,788 @@ fn map_draw(uc: &mut Emu) {
         }
     }
     uc.ret(0);
+}
+
+const SC_MAPS: u32 = 1564;
+const SC_RECTS: u32 = 1568;
+const SC_LIB: u32 = 1572;
+const SC_PANEL: u32 = 1576;
+const SC_ACTORS: u32 = 940;
+const MAP_STRIDE: u32 = 0x84;
+
+pub fn init_df_scene(uc: &mut Emu) {
+    let (sc, xy, wh, lib) = (uc.arg(0), uc.arg(1), uc.arg(2), uc.arg(3));
+    let sp = uc.reg_read(unicorn_engine::RegisterARM::SP).unwrap_or(0) as u32;
+    let (name_p, n, mode, cb) = (uc.r32(sp), uc.r32(sp + 4), uc.r32(sp + 8), uc.r32(sp + 12));
+    init_panel(uc, sc + SC_PANEL, xy, wh, sc, sc, n);
+    uc.w32(sc + SC_LIB, lib);
+    w16(uc, sc + 12, s16(mode as i32));
+    let cbs: [(u32, &'static str, ApiFn); 3] = [
+        (1620, "DF_Scene.logic", scene_logic),
+        (1624, "DF_Scene.paint", scene_paint),
+        (1640, "DF_Scene.event", scene_event),
+    ];
+    let methods: [(u32, &'static str, ApiFn); 7] = [
+        (1648, "DF_Scene.SetCamera", scene_set_camera),
+        (1652, "DF_Scene.MoveCamera", scene_move_camera),
+        (1656, "DF_Scene.SetMapView", scene_set_map_view),
+        (1660, "DF_Scene.AddActor", scene_add_actor),
+        (1664, "DF_Scene.MoveX", scene_move_x),
+        (1668, "DF_Scene.MoveY", scene_move_y),
+        (1672, "DF_Scene.StopScript", scene_stop_script),
+    ];
+    let tail = panel_tail(uc);
+    for (off, nm, f) in cbs.into_iter().chain(methods) {
+        let off = match off {
+            1640 if tail != 0 => continue,
+            1648.. => off - tail,
+            _ => off,
+        };
+        let t = runtime::method(uc, nm, f);
+        uc.w32(sc + off, t);
+    }
+    uc.w32(sc + 1552, 0);
+    for off in [14u32, 0, 2, 16, 18] {
+        w16(uc, sc + off, 0);
+    }
+    let raw = uc.cstr(name_p, 256).unwrap_or_default();
+    let name: String = raw.iter().map(|&c| c as char).collect();
+    let co = scene_load(uc, sc, &name, cb);
+    runtime::cocall(uc, co);
+}
+
+fn scene_load(uc: &mut Emu, sc: u32, name: &str, cb: u32) -> Co {
+    crate::api::dfpkg::sync_foreign(uc);
+    let data = crate::api::dfpkg::entry_bytes_by_name(uc, name).unwrap_or_default();
+    let raw = if data.first() == Some(&2) {
+        cbelib::lz::unpack_entry(&data).unwrap_or_default()
+    } else {
+        data
+    };
+    let buf = alloc(uc, raw.len().max(4) as u32, "scene_file");
+    uc.write(buf, &raw);
+    let mut pos = 0u32;
+    let sce2 = raw.starts_with(b"SCE2");
+    if sce2 {
+        pos = 4;
+    }
+    let rd = |pos: &mut u32| -> i32 {
+        let p = *pos as usize;
+        *pos += 2;
+        if p + 2 > raw.len() {
+            return 0;
+        }
+        i16::from_le_bytes([raw[p], raw[p + 1]]) as i32
+    };
+    let rs = |pos: &mut u32| -> String {
+        let p = *pos as usize;
+        let n = raw.get(p).copied().unwrap_or(0) as usize;
+        *pos += 1 + n as u32;
+        raw.get(p + 1..(p + 1 + n).min(raw.len())).unwrap_or(&[]).iter().map(|&c| c as char).collect()
+    };
+    let w = rd(&mut pos);
+    w16(uc, sc + 4, w);
+    let h = rd(&mut pos);
+    w16(uc, sc + 6, h);
+    let nm = rd(&mut pos).max(0);
+    w16(uc, sc + 10, nm);
+    let rects = alloc(uc, 8 * nm as u32, "scene_rects");
+    uc.w32(sc + SC_RECTS, rects);
+    let maps = alloc(uc, MAP_STRIDE * nm as u32, "scene_maps");
+    uc.w32(sc + SC_MAPS, maps);
+    if rs16(uc, sc + 12) == 1 {
+        let rb = render_buffer_global(uc);
+        w16(uc, rb + 6, 0);
+    }
+    let (pxy, pwh, lib) = (uc.r32(sc + 1600), uc.r32(sc + 1604), uc.r32(sc + SC_LIB));
+    for i in 0..nm as u32 {
+        let mn = rs(&mut pos);
+        let m = maps + MAP_STRIDE * i;
+        map_init(uc, m, pxy, pwh, lib, &mn, 0);
+        let t = runtime::method(uc, "DF_Map+0x7c", map_clip_dx);
+        uc.w32(m + 0x7c, t);
+        let t = runtime::method(uc, "DF_Map+0x80", map_clip_dy);
+        uc.w32(m + 0x80, t);
+        if rs16(uc, sc + 12) == 1 {
+            let rb = render_buffer_global(uc);
+            rb_add_map(uc, rb, m);
+        }
+        for k in 0..4 {
+            let v = rd(&mut pos);
+            w16(uc, rects + 8 * i + 2 * k, v);
+        }
+    }
+    let mut tpls: Vec<String> = Vec::new();
+    let mut acts: Vec<[i32; 4]> = Vec::new();
+    let mut inits: Vec<u32> = Vec::new();
+    if sce2 {
+        let na = rd(&mut pos);
+        if na > 0 {
+            let nl = rd(&mut pos).clamp(0, 6);
+            w16(uc, sc + 18, nl);
+            for i in 0..nl as u32 {
+                let v = rd(&mut pos);
+                w16(uc, sc + 1540 + 2 * i, v);
+            }
+            let nt = rd(&mut pos).clamp(0, 19);
+            for _ in 0..nt {
+                tpls.push(rs(&mut pos));
+            }
+            for _ in 0..na.min(100) {
+                acts.push([rd(&mut pos), rd(&mut pos), rd(&mut pos), rd(&mut pos)]);
+            }
+        }
+        let ns = rd(&mut pos).max(0);
+        w16(uc, sc + 1556, ns);
+        if ns > 0 {
+            let tab = alloc(uc, 20 * ns as u32, "scene_scripts");
+            uc.w32(sc + 1560, tab);
+            for i in 0..ns as u32 {
+                let script = rs(&mut pos);
+                let e = tab + 20 * i;
+                let ty = rd(&mut pos);
+                w16(uc, e + 8, ty);
+                let sw = rd(&mut pos);
+                w16(uc, e + 4, sw);
+                let sh = rd(&mut pos);
+                w16(uc, e + 6, sh);
+                let sx = rd(&mut pos);
+                w16(uc, e, sx);
+                let sy = rd(&mut pos);
+                w16(uc, e + 2, sy);
+                let th = crate::api::xs::load_named(uc, &script, 0);
+                uc.w32(e + 12, th.unwrap_or(0));
+                uc.write(e + 16, &[th.is_some() as u8]);
+                inits.extend(th);
+            }
+        }
+    }
+    let ppos = alloc(uc, 4, "scene_pos");
+    uc.w32(ppos, pos);
+    let done: crate::api::xs::Fin = Box::new(move |uc| scene_init_scripts(uc, inits, buf, ppos, cb));
+    scene_load_templates(uc, sc, tpls, acts, 0, done)
+}
+
+fn scene_init_scripts(uc: &mut Emu, mut ths: Vec<u32>, buf: u32, ppos: u32, cb: u32) -> Co {
+    if ths.is_empty() {
+        return if cb != 0 { Co::Call(cb, vec![buf, ppos], Box::new(|_, _| Co::Done(0))) } else { Co::Done(0) };
+    }
+    let t = ths.remove(0);
+    crate::api::xs::call_co(uc, t, b"Init", Box::new(move |uc| scene_init_scripts(uc, ths, buf, ppos, cb)))
+}
+
+fn scene_load_templates(uc: &mut Emu, sc: u32, tpls: Vec<String>, acts: Vec<[i32; 4]>, j: usize, done: crate::api::xs::Fin) -> Co {
+    if j < tpls.len() {
+        let a = sc + 60 + 44 * j as u32;
+        call_host(uc, init_df_actor, &[a, 0, 0]);
+        let id = crate::api::dfpkg::res_id_of_name(uc, &tpls[j]).map(|i| i as i32).unwrap_or(-1);
+        w16(uc, sc + 20 + 2 * j as u32, id);
+        w16(uc, sc + 14, j as i32 + 1);
+        let name = alloc(uc, tpls[j].len() as u32 + 1, "scene_tpl_name");
+        let bytes: Vec<u8> = tpls[j].chars().map(|c| c as u8).chain(std::iter::once(0)).collect();
+        uc.write(name, &bytes);
+        let f = uc.r32(a + 16);
+        let lib = uc.r32(sc + SC_LIB);
+        return Co::Call(f, vec![a, lib, name], Box::new(move |uc, _| scene_load_templates(uc, sc, tpls, acts, j + 1, done)));
+    }
+    for (k, ac) in acts.iter().enumerate() {
+        let a = alloc(uc, 44, "scene_actor");
+        call_host(uc, init_df_actor, &[a, ac[1] as u32, ac[2] as u32]);
+        uc.w32(sc + SC_ACTORS + 4 * k as u32, a);
+        let t = (ac[0].max(0) as u32).min(18);
+        let head = uc.r32(sc + 60 + 44 * t + 12);
+        uc.w32(a + 12, head);
+        w16(uc, sc + 1340 + 2 * k as u32, k as i32);
+        w16(uc, a + 4, ac[3]);
+    }
+    w16(uc, sc + 16, acts.len() as i32);
+    done(uc)
+}
+
+fn scene_maps(uc: &Emu, sc: u32) -> Vec<u32> {
+    let n = rs16(uc, sc + 10).max(0) as u32;
+    let base = uc.r32(sc + SC_MAPS);
+    (0..n).map(|i| base + MAP_STRIDE * i).collect()
+}
+
+fn scene_set_map_view(uc: &mut Emu) {
+    let (sc, x, y) = (uc.arg(0), uc.arg(1), uc.arg(2));
+    for m in scene_maps(uc, sc) {
+        call_host(uc, map_set_view, &[m, x, y]);
+    }
+    uc.ret(0);
+}
+
+fn scene_set_camera(uc: &mut Emu) {
+    let (sc, x, y) = (uc.arg(0), uc.arg(1), uc.arg(2));
+    for m in scene_maps(uc, sc) {
+        call_host(uc, map_set_view, &[m, x, y]);
+    }
+    w16(uc, sc, s16(x as i32));
+    w16(uc, sc + 2, s16(y as i32));
+    uc.ret(0);
+}
+
+fn scene_move_camera(uc: &mut Emu) {
+    let (sc, dx, dy) = (uc.arg(0), uc.arg(1), uc.arg(2));
+    for m in scene_maps(uc, sc) {
+        call_host(uc, map_move_view, &[m, dx, dy]);
+    }
+    let (x, y) = (rs16(uc, sc), rs16(uc, sc + 2));
+    w16(uc, sc, x + s16(dx as i32));
+    w16(uc, sc + 2, y + s16(dy as i32));
+    uc.ret(0);
+}
+
+fn scene_move_axis(uc: &mut Emu, f: ApiFn) {
+    let (sc, x, y, d) = (uc.arg(0), a16(uc, 1), a16(uc, 2), uc.arg(3));
+    let Some(&m) = scene_maps(uc, sc).first() else {
+        uc.ret(d);
+        return;
+    };
+    let r = uc.r32(sc + SC_RECTS);
+    let (ox, oy) = (rs16(uc, r), rs16(uc, r + 2));
+    let v = call_host(uc, f, &[m, s16(x - ox) as u32, s16(y - oy) as u32, d]);
+    uc.ret(v);
+}
+
+fn scene_move_x(uc: &mut Emu) {
+    scene_move_axis(uc, map_clip_dx);
+}
+
+fn scene_move_y(uc: &mut Emu) {
+    scene_move_axis(uc, map_clip_dy);
+}
+
+fn scene_stop_script(uc: &mut Emu) {
+    let (sc, h) = (uc.arg(0), uc.arg(1));
+    let tab = uc.r32(sc + 1560);
+    for i in 0..rs16(uc, sc + 1556).max(0) as u32 {
+        let e = tab + 20 * i;
+        if uc.r8(e + 16) != 0 && uc.r32(e + 12) == h {
+            uc.write(e + 16, &[0]);
+            break;
+        }
+    }
+    uc.ret(0);
+}
+
+fn scene_add_actor(uc: &mut Emu) {
+    let (sc, name_p, x, y) = (uc.arg(0), uc.arg(1), uc.arg(2), uc.arg(3));
+    let raw = uc.cstr(name_p, 256).unwrap_or_default();
+    let name: String = raw.iter().map(|&c| c as char).collect();
+    let id = crate::api::dfpkg::res_id_of_name(uc, &name).map(|i| i as i32).unwrap_or(-1);
+    let nt = rs16(uc, sc + 14).max(0);
+    let found = (0..nt).find(|&i| rs16(uc, sc + 20 + 2 * i as u32) == s16(id));
+    let co = match found {
+        Some(t) => scene_add_actor_done(uc, sc, t as u32, x, y),
+        None if nt < 19 => {
+            let a = sc + 60 + 44 * nt as u32;
+            call_host(uc, init_df_actor, &[a, 0, 0]);
+            w16(uc, sc + 20 + 2 * nt as u32, id);
+            w16(uc, sc + 14, nt + 1);
+            let (f, lib) = (uc.r32(a + 16), uc.r32(sc + SC_LIB));
+            Co::Call(f, vec![a, lib, name_p], Box::new(move |uc, _| scene_add_actor_done(uc, sc, nt as u32, x, y)))
+        }
+        None => Co::Done(0),
+    };
+    runtime::cocall(uc, co);
+}
+
+fn scene_add_actor_done(uc: &mut Emu, sc: u32, t: u32, x: u32, y: u32) -> Co {
+    let n = rs16(uc, sc + 16);
+    if n >= 100 {
+        return Co::Done(0);
+    }
+    let a = alloc(uc, 44, "scene_actor");
+    call_host(uc, init_df_actor, &[a, x, y]);
+    uc.w32(sc + SC_ACTORS + 4 * n as u32, a);
+    let head = uc.r32(sc + 60 + 44 * t + 12);
+    uc.w32(a + 12, head);
+    w16(uc, sc + 1340 + 2 * n as u32, n);
+    let ay = rs16(uc, a + 2);
+    for i in 0..n {
+        let k = rs16(uc, sc + 1340 + 2 * i as u32).max(0) as u32;
+        let other = uc.r32(sc + SC_ACTORS + 4 * k);
+        if rs16(uc, other + 2) > ay {
+            let mut j = n;
+            while j > i {
+                let v = rs16(uc, sc + 1340 + 2 * (j - 1) as u32);
+                w16(uc, sc + 1340 + 2 * j as u32, v);
+                j -= 1;
+            }
+            w16(uc, sc + 1340 + 2 * i as u32, n);
+            break;
+        }
+    }
+    if rs16(uc, sc + 18) == 0 {
+        w16(uc, sc + 18, 1);
+        w16(uc, sc + 1540, 0);
+    }
+    w16(uc, sc + 16, n + 1);
+    Co::Done(n as u32)
+}
+
+fn scene_logic(uc: &mut Emu) {
+    let sc = uc.arg(0);
+    let n = rs16(uc, sc + 16).max(0) as u32;
+    let calls: Vec<(u32, Vec<u32>)> = (0..n)
+        .map(|k| uc.r32(sc + SC_ACTORS + 4 * k))
+        .map(|a| (uc.r32(a + 28), vec![a]))
+        .collect();
+    let co = scene_calls(uc, calls, Box::new(move |uc| scene_scripts_from(uc, sc, 0, false)));
+    runtime::cocall(uc, co);
+}
+
+fn scene_event(uc: &mut Emu) {
+    let (sc, ty, p) = (uc.arg(0), uc.arg(1), uc.arg(2));
+    let k = if p != 0 { uc.r32(p) } else { 0 };
+    if (ty == 0 && k == 0x4000) || k == 0x20 {
+        let co = scene_scripts_from(uc, sc, 0, true);
+        runtime::cocall(uc, co);
+    } else {
+        uc.ret(0);
+    }
+}
+
+fn scene_script_hit(uc: &Emu, sc: u32, e: u32) -> bool {
+    let p = uc.r32(sc + 1552);
+    if p == 0 {
+        return false;
+    }
+    let near = |a: i32, half: i32, b: i32| a - half <= b && b <= a + half;
+    near(rs16(uc, e), rs16(uc, e + 4) >> 1, rs16(uc, p))
+        && near(rs16(uc, e + 2), rs16(uc, e + 6) >> 1, rs16(uc, p + 2))
+}
+
+fn scene_scripts_from(uc: &mut Emu, sc: u32, from: u32, event: bool) -> Co {
+    let mut i = from;
+
+    while (i as i32) < rs16(uc, sc + 1556) {
+        let e = uc.r32(sc + 1560) + 20 * i;
+        i += 1;
+        if uc.r8(e + 16) == 0 {
+            continue;
+        }
+        let run = match rs16(uc, e + 8) {
+            0 => !event,
+            1 => !event && scene_script_hit(uc, sc, e),
+            2 => (event || uc.r32(sc + 1552) != 0 && uc.get_data().rt.keys_down & 0x4020 != 0) && scene_script_hit(uc, sc, e),
+            _ => false,
+        };
+        if run {
+            let th = uc.r32(e + 12);
+            return crate::api::xs::trigger_co(uc, th, Box::new(move |uc| scene_scripts_from(uc, sc, i, event)));
+        }
+    }
+    Co::Done(0)
+}
+
+fn scene_paint(uc: &mut Emu) {
+    let sc = uc.arg(0);
+    for m in scene_maps(uc, sc) {
+        call_host(uc, map_draw, &[m]);
+    }
+    let (cx, cy) = (rs16(uc, sc) - rs16(uc, sc + 1600), rs16(uc, sc + 2) - rs16(uc, sc + 1602));
+    let mut calls: Vec<(u32, Vec<u32>)> = Vec::new();
+    let n = rs16(uc, sc + 16).max(0) as u32;
+    for j in 0..rs16(uc, sc + 18).max(0) as u32 {
+        let layer = uc.r16(sc + 1540 + 2 * j);
+        for k in 0..n {
+            let a = uc.r32(sc + SC_ACTORS + 4 * k);
+            if uc.r16(a + 4) == layer {
+                calls.push((uc.r32(a + 24), vec![a, s16(cx) as u32, s16(cy) as u32]));
+            }
+        }
+    }
+    let co = scene_calls(uc, calls, Box::new(|_| Co::Done(0)));
+    runtime::cocall(uc, co);
+}
+
+fn scene_calls(uc: &mut Emu, mut calls: Vec<(u32, Vec<u32>)>, fin: crate::api::xs::Fin) -> Co {
+    if calls.is_empty() {
+        return fin(uc);
+    }
+    let (f, args) = calls.remove(0);
+    Co::Call(f, args, Box::new(move |uc, _| scene_calls(uc, calls, fin)))
+}
+
+fn map_clip_dx(uc: &mut Emu) {
+    let (m, x, y, d) = (uc.arg(0), a16(uc, 1), a16(uc, 2), uc.arg(3) as i32);
+    let end = x + d;
+    if end <= 0 {
+        uc.ret(s16(-x) as u32);
+        return;
+    }
+    let lim = uc.r32(m) as i32 - 1;
+    if end >= lim {
+        uc.ret(s16(lim - x) as u32);
+        return;
+    }
+    let (tw, th) = (uc.r32(m + 8) as i32, uc.r32(m + 12) as i32);
+    if tw <= 0 || th <= 0 {
+        uc.ret(d as u32);
+        return;
+    }
+    let (c0, c1) = (x / tw, end / tw);
+    if c0 != c1 {
+        let row = y / th;
+        let a = map_cell(uc, m, c0, row) >> 28;
+        let b = map_cell(uc, m, c1, row) >> 28;
+        if d < 0 && (a & 1 != 0 || b & 4 != 0) {
+            uc.ret(s16(tw * c0 - x) as u32);
+            return;
+        }
+        if d > 0 && (a & 4 != 0 || b & 1 != 0) {
+            uc.ret(s16(tw * c1 - 1 - x) as u32);
+            return;
+        }
+    }
+    uc.ret(d as u32);
+}
+
+fn map_clip_dy(uc: &mut Emu) {
+    let (m, x, y, d) = (uc.arg(0), a16(uc, 1), a16(uc, 2), uc.arg(3) as i32);
+    let end = y + d;
+    if end <= 0 {
+        uc.ret(s16(-y) as u32);
+        return;
+    }
+    let lim = uc.r32(m + 4) as i32 - 1;
+    if end >= lim {
+        uc.ret(s16(lim - y) as u32);
+        return;
+    }
+    let (tw, th) = (uc.r32(m + 8) as i32, uc.r32(m + 12) as i32);
+    if tw <= 0 || th <= 0 {
+        uc.ret(d as u32);
+        return;
+    }
+    let (r0, r1) = (y / th, end / th);
+    if r0 != r1 {
+        let col = x / tw;
+        let a = map_cell(uc, m, col, r0) >> 28;
+        let b = map_cell(uc, m, col, r1) >> 28;
+        if d < 0 && (a & 2 != 0 || b & 8 != 0) {
+            uc.ret(s16(th * r0 - y) as u32);
+            return;
+        }
+        if d > 0 && (a & 8 != 0 || b & 2 != 0) {
+            uc.ret(s16(th * r1 - 1 - y) as u32);
+            return;
+        }
+    }
+    uc.ret(d as u32);
+}
+
+fn render_buffer_global(uc: &mut Emu) -> u32 {
+    let p = uc.get_data().rt.df_render_buffer;
+    if p != 0 {
+        return p;
+    }
+    let p = alloc(uc, 0x80, "df_render_buffer");
+    uc.get_data_mut().rt.df_render_buffer = p;
+    p
+}
+
+pub fn get_render_buffer(uc: &mut Emu) {
+    let p = render_buffer_global(uc);
+    uc.ret(p);
+}
+
+pub fn get_vscroll_buffer(uc: &mut Emu) {
+    let mut p = uc.get_data().rt.df_vscroll_buffer;
+    if p == 0 {
+        p = alloc(uc, 0x100, "df_vscroll_buffer");
+        uc.get_data_mut().rt.df_vscroll_buffer = p;
+    }
+    uc.ret(p);
+}
+
+pub fn init_df_map_render_buffer(uc: &mut Emu) {
+    let (rb, gfx_obj, xy, wh) = (uc.arg(0), uc.arg(1), uc.arg(2), uc.arg(3));
+    let rb = if rb == 0 { render_buffer_global(uc) } else { rb };
+    let sp = uc.reg_read(unicorn_engine::RegisterARM::SP).unwrap_or(0) as u32;
+    let n = uc.r32(sp);
+    init_panel(uc, rb + 40, xy, wh, rb, rb, n);
+    let methods: [(u32, &'static str, ApiFn); 4] = [
+        (88, "DF_MapRenderBuffer.paint", rb_paint),
+        (112, "DF_MapRenderBuffer+0x70", rb_add),
+        (116, "DF_MapRenderBuffer+0x74", rb_set_view),
+        (120, "DF_MapRenderBuffer+0x78", rb_move_view),
+    ];
+    for (off, nm, f) in methods {
+        let off = if off >= 112 { off - panel_tail(uc) } else { off };
+        let t = runtime::method(uc, nm, f);
+        uc.w32(rb + off, t);
+    }
+    uc.w32(rb + 16, wh);
+    uc.w32(rb + 36, gfx_obj);
+    uc.write(rb, &[1]);
+    w16(uc, rb + 6, 0);
+    let (w, h) = (rs16(uc, rb + 16), rs16(uc, rb + 18));
+    w16(uc, rb + 8, -w);
+    w16(uc, rb + 10, -h);
+    w16(uc, rb + 12, 0);
+    w16(uc, rb + 14, 0);
+    uc.ret(0);
+}
+
+fn rb_maps(uc: &Emu, rb: u32) -> Vec<u32> {
+    let n = rs16(uc, rb + 6).clamp(0, 4) as u32;
+    (0..n).map(|i| uc.r32(rb + 20 + 4 * i)).filter(|&m| m != 0).collect()
+}
+
+fn rb_add_map(uc: &mut Emu, rb: u32, m: u32) {
+    let n = rs16(uc, rb + 6);
+    if (0..4).contains(&n) {
+        uc.w32(rb + 20 + 4 * n as u32, m);
+        w16(uc, rb + 6, n + 1);
+    }
+}
+
+fn rb_add(uc: &mut Emu) {
+    let (rb, m) = (uc.arg(0), uc.arg(1));
+    rb_add_map(uc, rb, m);
+    uc.ret(rb);
+}
+
+pub fn rb_paint(uc: &mut Emu) {
+    let rb = uc.arg(0);
+    for m in rb_maps(uc, rb) {
+        call_host(uc, map_draw, &[m]);
+    }
+    uc.ret(0);
+}
+
+fn rb_set_view_at(uc: &mut Emu, rb: u32, x: i32, y: i32) {
+    for m in rb_maps(uc, rb) {
+        call_host(uc, map_set_view, &[m, x as u32, y as u32]);
+    }
+    w16(uc, rb + 12, x);
+    w16(uc, rb + 14, y);
+    let (w, h) = (rs16(uc, rb + 16), rs16(uc, rb + 18));
+    w16(uc, rb + 8, x - w);
+    w16(uc, rb + 10, y - h);
+}
+
+fn rb_set_view(uc: &mut Emu) {
+    let (rb, x, y) = (uc.arg(0), a16(uc, 1), a16(uc, 2));
+    rb_set_view_at(uc, rb, x, y);
+    uc.ret(0);
+}
+
+fn rb_move_by(uc: &mut Emu, rb: u32, dx: i32, dy: i32) {
+    for m in rb_maps(uc, rb) {
+        call_host(uc, map_move_view, &[m, dx as u32, dy as u32]);
+    }
+    let (x, y) = (rs16(uc, rb + 12), rs16(uc, rb + 14));
+    w16(uc, rb + 12, x + dx);
+    w16(uc, rb + 14, y + dy);
+}
+
+fn rb_move_view(uc: &mut Emu) {
+    let (rb, dx, dy) = (uc.arg(0), a16(uc, 1), a16(uc, 2));
+    rb_move_by(uc, rb, dx, dy);
+    uc.ret(0);
+}
+
+pub fn init_df_map_vscroll_buffer(uc: &mut Emu) {
+    let (vb, gfx_obj, xy, wh) = (uc.arg(0), uc.arg(1), uc.arg(2), uc.arg(3));
+    let (n, tw, th) = (uc.arg(4), a16(uc, 5), a16(uc, 6));
+    init_panel(uc, vb + 44, xy, wh, vb, vb, n);
+    let methods: [(u32, &'static str, ApiFn); 4] = [
+        (92, "DF_MapVScollBuffer.paint", vb_paint),
+        (116, "DF_MapVScollBuffer+0x74", vb_add),
+        (120, "DF_MapVScollBuffer+0x78", vb_move_view),
+        (124, "DF_MapVScollBuffer+0x7c", vb_set_view),
+    ];
+    for (off, nm, f) in methods {
+        let off = if off >= 116 { off - panel_tail(uc) } else { off };
+        let t = runtime::method(uc, nm, f);
+        uc.w32(vb + off, t);
+    }
+    uc.w32(vb + 16, wh);
+    w16(uc, vb + 20, tw);
+    w16(uc, vb + 22, th);
+    uc.w32(vb + 40, gfx_obj);
+    w16(uc, vb + 2, 0);
+    w16(uc, vb + 4, -1);
+    uc.ret(0xFFFF_FFFF);
+}
+
+fn vb_maps(uc: &Emu, vb: u32) -> Vec<u32> {
+    let n = rs16(uc, vb + 2).clamp(0, 4) as u32;
+    (0..n).map(|i| uc.r32(vb + 24 + 4 * i)).filter(|&m| m != 0).collect()
+}
+
+fn vb_add(uc: &mut Emu) {
+    let (vb, m) = (uc.arg(0), uc.arg(1));
+    let n = rs16(uc, vb + 2);
+    if (0..4).contains(&n) {
+        uc.w32(vb + 24 + 4 * n as u32, m);
+        w16(uc, vb + 2, n + 1);
+    }
+    uc.ret(vb);
+}
+
+fn vb_paint(uc: &mut Emu) {
+    let vb = uc.arg(0);
+    let (x, y) = (rs16(uc, vb + 68), rs16(uc, vb + 70));
+    let (w, h) = (rs16(uc, vb + 16), rs16(uc, vb + 18));
+    if rs16(uc, vb + 4) < 0 {
+        w16(uc, vb + 4, h);
+        let th = rs16(uc, vb + 22);
+        w16(uc, vb + 6, h + th);
+    }
+    uc.get_data_mut().rt.oldlib_clip = [x, y, s16(x + w), s16(y + h)];
+    for m in vb_maps(uc, vb) {
+        call_host(uc, map_draw, &[m]);
+    }
+    uc.ret(0);
+}
+
+fn vb_move_view(uc: &mut Emu) {
+    let (vb, dx, dy) = (uc.arg(0), a16(uc, 1), a16(uc, 2));
+    for m in vb_maps(uc, vb) {
+        call_host(uc, map_move_view, &[m, dx as u32, dy as u32]);
+    }
+    let (y, x) = (rs16(uc, vb + 6), rs16(uc, vb + 8));
+    w16(uc, vb + 6, y + dy);
+    w16(uc, vb + 8, x + dx);
+    uc.ret(0);
+}
+
+fn vb_set_view(uc: &mut Emu) {
+    let (vb, x, y) = (uc.arg(0), a16(uc, 1), a16(uc, 2));
+    for m in vb_maps(uc, vb) {
+        call_host(uc, map_set_view, &[m, x as u32, y as u32]);
+    }
+    w16(uc, vb + 8, x);
+    uc.ret(0);
+}
+
+pub fn collection_test(uc: &mut Emu) {
+    let [a, aw, b, bw] = [0, 1, 2, 3].map(|i| uc.arg(i));
+    let hit = [0u32, 16].iter().all(|&k| {
+        let v = |r: u32| s16((r >> k) as i32);
+        v(a) + v(aw) > v(b) && v(b) + v(bw) > v(a)
+    });
+    uc.ret(u32::from(hit));
+}
+
+pub fn get_text_line(uc: &mut Emu) {
+    let s = uc.cstr(uc.arg(0), 4096).unwrap_or_default();
+    let width = uc.arg(1) as i32;
+    let (full, half) = (font_w(uc, true), font_w(uc, false));
+    let at = |i: usize| s.get(i).copied().unwrap_or(0);
+    let (mut w, mut i, mut lines) = (0i32, 0usize, 0u32);
+    while at(i) != 0 {
+        if at(i) == b'\n' {
+            w = 0;
+            while at(i) == b'\n' {
+                i += 1;
+            }
+            lines += 1;
+            continue;
+        }
+        let two = at(i) & 0x80 != 0;
+        let step = if two { 2 } else { 1 };
+        w += if two { full } else { str_width(uc, &[at(i)]) + half };
+        if w > width {
+            lines += 1;
+            let c = at(i + step);
+            w = if c & 0x80 != 0 {
+                full
+            } else if c == 0 {
+                0
+            } else {
+                str_width(uc, &[c])
+            };
+        }
+        i += step;
+    }
+    uc.ret(lines + u32::from(w > 0));
+}
+
+pub fn talk_repaint(uc: &mut Emu) {
+    let l = uc.arg(0);
+    let v = [1, 2, 3, 4].map(|i| a16(uc, i));
+    let n = rs16(uc, l + 4);
+    if n >= 0 && n < rs16(uc, l + 6) {
+        let r = uc.r32(uc.r32(l) + 4 * n as u32);
+        for (i, x) in v.into_iter().enumerate() {
+            w16(uc, r + 2 * i as u32, x);
+        }
+        w16(uc, l + 4, n + 1);
+    }
+    uc.ret(l);
+}
+
+pub fn init_talker(uc: &mut Emu) {
+    let (t, l) = (uc.arg(0), uc.arg(1));
+    uc.w32(t, l);
+    let f = runtime::method(uc, "Talker+0x4", talker_send);
+    uc.w32(t + 4, f);
+    uc.ret(t);
+}
+
+fn talker_send(uc: &mut Emu) {
+    let l = uc.r32(uc.arg(0));
+    let args = vec![l, uc.arg(1), uc.arg(2), uc.arg(3), uc.arg(4)];
+    let co = Co::Call(uc.r32(l + 8), args, Box::new(|_, v| Co::Done(v)));
+    runtime::cocall(uc, co);
+}
+
+pub fn init_listener(uc: &mut Emu) {
+    init_listener_slots(uc, 4);
+}
+
+pub fn init_listener_v3(uc: &mut Emu) {
+    init_listener_slots(uc, 1);
+}
+
+fn init_listener_slots(uc: &mut Emu, used: usize) {
+    let (l, mem, n) = (uc.arg(0), uc.arg(1), a16(uc, 2));
+    w16(uc, l + 6, n);
+    w16(uc, l + 4, 0);
+    let slots: [(u32, &'static str, ApiFn); 4] = [
+        (8, "Listener+0x8", talk_repaint),
+        (12, "Listener+0xc", noop),
+        (16, "Listener+0x10", talk_repaint),
+        (20, "Listener+0x14", init_talker),
+    ];
+    for (off, nm, f) in slots.into_iter().take(used) {
+        let t = runtime::method(uc, nm, f);
+        uc.w32(l + off, t);
+    }
+    if n <= 0 {
+        uc.w32(l, 0);
+        uc.ret(0);
+        return;
+    }
+    let co = Co::Call(
+        uc.r32(mem + 12),
+        vec![mem, 4 * n as u32],
+        Box::new(move |uc, tab| {
+            uc.w32(l, tab);
+            listener_rects(uc, mem, tab, n as u32)
+        }),
+    );
+    runtime::cocall(uc, co);
+}
+
+fn listener_rects(uc: &mut Emu, mem: u32, tab: u32, left: u32) -> Co {
+    if left == 0 || tab == 0 {
+        return Co::Done(0);
+    }
+    let i = left - 1;
+    Co::Call(
+        uc.r32(mem + 12),
+        vec![mem, 8],
+        Box::new(move |uc, r| {
+            uc.w32(tab + 4 * i, r);
+            listener_rects(uc, mem, tab, i)
+        }),
+    )
 }

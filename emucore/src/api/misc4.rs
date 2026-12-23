@@ -2,7 +2,7 @@
 use crate::machine::{Emu, Mach};
 use crate::runtime;
 
-use super::fileio::{wstr, COOLBAR_DIR};
+use super::fileio::{coolbar_dir_of, wstr};
 
 fn s32(v: u32) -> i32 {
     v as i32
@@ -69,6 +69,35 @@ pub fn is_bottom_screen(uc: &mut Emu) {
     uc.ret(u32::from(r));
 }
 
+pub fn screen_logic(uc: &mut Emu) {
+    let (ev, param) = (uc.arg(0), uc.arg(1));
+    let list = crate::runtime::live_screens(uc);
+    let co = screen_logic_from(uc, list, ev, param);
+    crate::runtime::cocall(uc, co);
+}
+
+fn screen_logic_from(uc: &mut Emu, mut list: Vec<(u32, u32, u32)>, ev: u32, param: u32) -> crate::runtime::Co {
+    use crate::runtime::Co;
+    while let Some((scr, p, flag)) = list.pop() {
+        let f = uc.r32(scr + 8);
+        if f == 0 {
+            continue;
+        }
+        return Co::Call(
+            f,
+            vec![p, ev, param],
+            Box::new(move |uc, r| {
+                if r != 0 || (flag != 0 && ev <= 5) {
+                    Co::Done(r)
+                } else {
+                    screen_logic_from(uc, list, ev, param)
+                }
+            }),
+        );
+    }
+    Co::Done(0)
+}
+
 pub fn get_lcd_buffer(uc: &mut Emu) {
     let v = uc.get_data().rt.gfx.buf;
     uc.ret(v);
@@ -108,7 +137,7 @@ pub fn ucs2_strcmp(uc: &mut Emu) {
 
 pub fn coolbar_full_path(uc: &mut Emu) {
     let (out, name) = (uc.arg(0), uc.arg(1));
-    let s = format!("{COOLBAR_DIR}{}", wstr(uc, name, 4096));
+    let s = format!("{}{}", coolbar_dir_of(uc), wstr(uc, name, 4096));
     super::fileio::wwrite(uc, out, &s);
     uc.ret(out);
 }

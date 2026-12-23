@@ -5,7 +5,7 @@ use crate::machine::{Emu, Mach};
 pub fn memcpy(uc: &mut Emu) {
     let (d, s, n) = (uc.arg(0), uc.arg(1), uc.arg(2));
     if n != 0 {
-        if let Ok(b) = uc.mem_read_as_vec(s as u64, n as usize) {
+        if let Ok(b) = uc.read_guest(s, n as usize) {
             uc.write(d, &b);
         }
     }
@@ -16,6 +16,9 @@ pub fn memset(uc: &mut Emu) {
     let (d, c, n) = (uc.arg(0), (uc.arg(1) & 0xFF) as u8, uc.arg(2));
     if n != 0 {
         fill(uc, d, c, n);
+    }
+    if c == 0 {
+        uc.get_data_mut().rt.last_memset = (d, n);
     }
     uc.ret(d);
 }

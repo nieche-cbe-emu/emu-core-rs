@@ -21,9 +21,25 @@ pub struct Vfs {
     pub root: PathBuf,
     pub base: Option<PathBuf>,
     pub handles: HashMap<u32, File>,
-    next_h: u32,
 
     pub self_path: Option<PathBuf>,
+}
+
+pub fn dfwsms3_blob() -> Vec<u8> {
+    let mut body = vec![0u8; 0x80];
+    let n = (body.len() - 4) as u16;
+    body[2..4].copy_from_slice(&n.to_be_bytes());
+    body[20] = 0x11;
+    stored(&body)
+}
+
+fn stored(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for chunk in body.chunks(127) {
+        out.push(0x80 | chunk.len() as u8);
+        out.extend_from_slice(chunk);
+    }
+    out
 }
 
 pub fn downinfo_blob() -> Vec<u8> {
@@ -38,12 +54,7 @@ pub fn downinfo_blob() -> Vec<u8> {
     body.resize(0x80, 0);
     let n = (body.len() - 4) as u16;
     body[2..4].copy_from_slice(&n.to_be_bytes());
-    let mut out = Vec::new();
-    for chunk in body.chunks(127) {
-        out.push(0x80 | chunk.len() as u8);
-        out.extend_from_slice(chunk);
-    }
-    out
+    stored(&body)
 }
 
 pub const SELF_PATH: &str = "C:\\.nieche\\self.cbe";
@@ -61,7 +72,6 @@ impl Vfs {
             root,
             base,
             handles: HashMap::new(),
-            next_h: 1,
             self_path: None,
         }
     }
@@ -90,7 +100,20 @@ impl Vfs {
     }
 
     pub fn host_path(&self, path: &str) -> PathBuf {
-        ci_join(&self.root, &Self::norm(path))
+        ci_join(&self.root, &self.place(Self::norm(path)))
+    }
+
+    fn place(&self, rel: String) -> String {
+        use crate::api::fileio::{COOLBAR_DIR, COOLBAR_DIR_QVGA};
+        let (head, rest) = rel.split_once('/').unwrap_or((&rel, ""));
+        if !head.eq_ignore_ascii_case(COOLBAR_DIR_QVGA) {
+            return rel;
+        }
+        let to = format!("{COOLBAR_DIR}/{rest}");
+        if ci_join(&self.root, &rel).is_file() && !ci_join(&self.root, &to).exists() {
+            return rel;
+        }
+        to
     }
 
     pub fn resolve(&self, path: &str) -> PathBuf {
@@ -100,6 +123,7 @@ impl Vfs {
                 return p.clone();
             }
         }
+        let rel = self.place(rel);
         let over = ci_join(&self.root, &rel);
         if over.exists() {
             return over;
@@ -122,7 +146,17 @@ impl Vfs {
     pub fn synth_content(path: &str) -> Option<Vec<u8>> {
         let n = Self::norm(path);
         let base = n.rsplit('/').next().unwrap_or("").to_lowercase();
-        (base == "downinfo.dat").then(downinfo_blob)
+        if base == "downinfo.dat" || (base.starts_with("downinfo2") && base.ends_with(".dat")) {
+            Some(downinfo_blob())
+        } else if base == "dfwsmsv3.dat" {
+            Some(dfwsms3_blob())
+        } else {
+            None
+        }
+    }
+
+    fn free_handle(&self) -> u32 {
+        (1..).find(|h| !self.handles.contains_key(h)).unwrap_or(1)
     }
 
     pub fn open(&mut self, path: &str, mode: &str) -> u32 {
@@ -140,8 +174,7 @@ impl Vfs {
                 return OPEN_FAIL;
             };
             let Ok(f) = File::open(p) else { return OPEN_FAIL };
-            let h = self.next_h;
-            self.next_h += 1;
+            let h = self.free_handle();
             self.handles.insert(h, f);
             return h;
         }
@@ -155,7 +188,9 @@ impl Vfs {
             return OPEN_FAIL;
         }
         let create = m.contains('w') || m.contains('a');
-        if !hp.exists() {
+
+        let blank = !writing && std::fs::metadata(&hp).is_ok_and(|m| m.len() == 0);
+        if !hp.exists() || (blank && Self::synth_content(path).is_some()) {
             let synth = if create { None } else { Self::synth_content(path) };
             if let Some(data) = synth {
                 mkparent(&hp);
@@ -182,8 +217,7 @@ impl Vfs {
             o.read(true).open(&hp)
         };
         let Ok(f) = r else { return OPEN_FAIL };
-        let h = self.next_h;
-        self.next_h += 1;
+        let h = self.free_handle();
         self.handles.insert(h, f);
         h
     }
@@ -210,7 +244,9 @@ impl Vfs {
         let Some(f) = self.handles.get_mut(&h) else {
             return Vec::new();
         };
-        let mut v = vec![0u8; n];
+
+        let left = f.metadata().map(|m| m.len()).unwrap_or(0).saturating_sub(f.stream_position().unwrap_or(0));
+        let mut v = vec![0u8; n.min(left as usize)];
         match f.read(&mut v) {
             Ok(k) => {
                 v.truncate(k);
@@ -306,6 +342,24 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn qvga_dir_is_same_place() {
+        let tmp = std::env::temp_dir().join(format!("nieche-qvga-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mut v = Vfs::new(tmp.clone(), None);
+
+        let h = v.open(".system/MB_MSTAR_WQVGA\\ldj\\a.dat", "w+");
+        v.write(h, b"x");
+        v.close(h);
+        assert!(v.exists("CoolBar_H_QVGA\\ldj\\a.dat"));
+
+        std::fs::create_dir_all(tmp.join("CoolBar_H_QVGA")).unwrap();
+        std::fs::write(tmp.join("CoolBar_H_QVGA/old.dat"), b"y").unwrap();
+        assert_eq!(v.host_path("CoolBar_H_QVGA\\old.dat"), tmp.join("CoolBar_H_QVGA/old.dat"));
+        assert!(v.exists("coolbar_h_qvga\\old.dat"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn norm_clamps_parent_dir() {

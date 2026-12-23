@@ -17,6 +17,8 @@ pub struct Gfx {
 
     pub bytes: u32,
 
+    pub fixed: bool,
+
     pub frames: u64,
 
     pub masks: HashMap<u32, Vec<u8>>,
@@ -34,6 +36,7 @@ impl Default for Gfx {
             w: 240,
             h: 400,
             bytes: 240 * 400 * 2,
+            fixed: false,
             frames: 0,
             masks: HashMap::new(),
             by_stream: HashMap::new(),
@@ -44,10 +47,12 @@ impl Default for Gfx {
 
 pub fn init_fb(uc: &mut Emu, w: u32, h: u32) {
     let bytes = w * h * 2;
+
+    let room = bytes.max(240 * 400 * 2);
     let buf = uc
         .get_data_mut()
         .heap
-        .alloc(bytes, "LCD", true)
+        .alloc(room, "LCD", true)
         .expect("帧缓冲分配失败");
     crate::api::fill(uc, buf, 0, bytes);
     let img = uc
@@ -119,7 +124,8 @@ pub fn maybe_adopt(uc: &mut Emu, w: u32, h: u32) {
     let (lo_w, hi_w, lo_h, hi_h) = ADOPT_RANGE;
     {
         let g = &uc.get_data().rt.gfx;
-        if g.frames >= ADOPT_BEFORE_FRAME
+        if g.fixed
+            || g.frames >= ADOPT_BEFORE_FRAME
             || (w, h) == (g.w, g.h)
             || !(lo_w <= w && w <= hi_w && lo_h <= h && h <= hi_h)
             || w * h * 2 > g.bytes
@@ -333,6 +339,15 @@ pub fn blit(
             break;
         }
         match &mask {
+
+            None if alpha => {
+                for i in (0..w2).step_by(2) {
+                    if sbuf[so + i] | sbuf[so + i + 1] != 0 {
+                        dbuf[dof + i] = sbuf[so + i];
+                        dbuf[dof + i + 1] = sbuf[so + i + 1];
+                    }
+                }
+            }
             None => dbuf[dof..dof + w2].copy_from_slice(&sbuf[so..so + w2]),
             Some(mk) => {
                 let mo = (sy as usize + row) * s.st as usize + sx as usize;

@@ -32,6 +32,8 @@ pub struct Rt {
     pub style: Style,
 
     pub gamelib_v3: bool,
+
+    pub old_ret: Option<u32>,
     pub host: u32,
     pub sys_tbl: u32,
     pub game_tbl: u32,
@@ -48,6 +50,8 @@ pub struct Rt {
     pub init_map: HashMap<u32, u32>,
 
     pub init_dsts: BTreeSet<u32>,
+
+    pub last_memset: (u32, u32),
 
     pub old_billing: bool,
     pub mod_cb0: u32,
@@ -76,6 +80,14 @@ pub struct Rt {
 
     pub sub_screen: u32,
 
+    pub next_sub_screen: u32,
+
+    pub df_render_buffer: u32,
+    pub df_vscroll_buffer: u32,
+
+    pub dir_names: [u32; 4],
+    pub in_frame: bool,
+
     pub next_screen: Option<(u32, u32, u32)>,
     pub keys_down: u32,
     pub keys_up: u32,
@@ -89,6 +101,9 @@ pub struct Rt {
     pub touch_drag: u32,
 
     pub exit_requested: bool,
+
+    pub input: Option<crate::api::input::Request>,
+    pub input_new: bool,
     pub tick: u64,
 
     pub frame_ms: u64,
@@ -100,14 +115,13 @@ pub struct Rt {
 
     pub co_frames: Vec<(CoK, u32, u32)>,
     pub co_trap: u32,
+    pub xs: crate::api::xs::Xs,
 
     pub oldlib_clip: [i32; 4],
 
     pub piclib_tmpimg: u32,
 
     pub datapackage: u32,
-
-    pub dfblock: u32,
 
     pub module_name: String,
 
@@ -175,9 +189,11 @@ impl Rt {
             aps_dev: 0,
             billing_reg: HashMap::new(),
             gamelib_v3: false,
+            old_ret: None,
             host_bufs: HashMap::new(),
             init_map: HashMap::new(),
             init_dsts: BTreeSet::new(),
+            last_memset: (0, 0),
             old_billing: false,
             mod_cb0: 0,
             mod_cb1: 0,
@@ -194,6 +210,11 @@ impl Rt {
             pending: Vec::new(),
             screens: Vec::new(),
             sub_screen: 0,
+            next_sub_screen: 0,
+            df_render_buffer: 0,
+            df_vscroll_buffer: 0,
+            dir_names: [0; 4],
+            in_frame: false,
             next_screen: None,
             keys_down: 0,
             keys_up: 0,
@@ -204,17 +225,19 @@ impl Rt {
             touch_hold: 0,
             touch_drag: 0,
             exit_requested: false,
+            input: None,
+            input_new: false,
             tick: 0,
             frame_ms: 40,
             frames: 0,
             installed: HashMap::new(),
             methods: HashMap::new(),
             co_frames: Vec::new(),
+            xs: Default::default(),
             co_trap: 0,
-            oldlib_clip: [0; 4],
+            oldlib_clip: [0, 0, 240, 400],
             piclib_tmpimg: 0,
             datapackage: 0,
-            dfblock: 0,
             module_name: String::new(),
             res_off: 0,
             dp_full_path: 0,
@@ -373,6 +396,11 @@ fn h_initer(uc: &mut Emu) {
                 }
             }
         }
+
+        let (md, mn) = uc.get_data().rt.last_memset;
+        if md == dst && mn >= 8 && mn % 4 == 0 && mn <= mgr_size(get_off) + 0x40 {
+            n = mn;
+        }
         if let Ok(buf) = uc.mem_read_as_vec(src as u64, n as usize) {
             uc.write(dst, &buf);
         }
@@ -450,6 +478,18 @@ pub fn manager_by_tag(uc: &mut Emu, tag: &'static str) -> u32 {
     addr
 }
 
+fn qvga_slot(uc: &Emu, tag: &str, off: u32) -> Option<&'static str> {
+    if tag != crate::api::LCD_T || !uc.get_data().fixed_base {
+        return None;
+    }
+    match off {
+        0xb4 => Some("IMG_ReleaseDataPage"),
+        0xc4 => Some("IMG_CreateImageFormIdEx"),
+        0xc8 => Some("IMG_CreateImageFormStream"),
+        _ => None,
+    }
+}
+
 fn build_manager(uc: &mut Emu, tag: Option<&'static str>) -> u32 {
     let size = match tag.and_then(vmspec::mgr) {
         Some(m) if m.size != 0 => m.size + 0x100,
@@ -465,8 +505,8 @@ fn build_manager(uc: &mut Emu, tag: Option<&'static str>) -> u32 {
     let mut off = 0u32;
     while off < size {
         let fname = tag
-            .and_then(|t| vmspec::field(t, off))
-            .map(|f| f.name.to_string())
+            .and_then(|t| qvga_slot(uc, t, off).or_else(|| vmspec::field(t, off).map(|f| f.name)))
+            .map(|n| n.to_string())
             .unwrap_or_else(|| {
                 let base = tag.map(|t| &t[..t.len().saturating_sub(3)]).unwrap_or("mgr");
                 format!("{base}+{off:#x}")
@@ -598,9 +638,12 @@ pub fn setup(uc: &mut Emu, m: &cbelib::CbeModule) {
     uc.w32(host + 0x0c, tr);
 
     uc.get_data_mut().rt.style = entry_style(m);
-    uc.get_data_mut().rt.screen_w = 240;
-    uc.get_data_mut().rt.screen_h = 400;
-    crate::gfx::init_fb(uc, 240, 400);
+    let (w, h) = m.screen;
+    uc.get_data_mut().rt.screen_w = w;
+    uc.get_data_mut().rt.screen_h = h;
+    crate::gfx::init_fb(uc, w, h);
+    uc.get_data_mut().rt.gfx.fixed = m.screen_fixed;
+    uc.get_data_mut().rt.oldlib_clip = [0, 0, w as i32, h as i32];
     {
 
         let home = std::env::var("NIECHE_HOME")
@@ -655,7 +698,7 @@ pub const OLD_REGISTER_APP: u32 = 1950;
 
 pub const OLD_FETCH: u32 = 2001;
 
-pub const OLD_STR_WIDTH: u32 = 1016;
+pub const OLD_GB2UCS2: u32 = 1016;
 
 pub const OLD_WCSLEN: u32 = 1048;
 
@@ -665,6 +708,12 @@ pub const OLD_MEM_SID: u32 = 143;
 
 fn h_old_syscall(uc: &mut Emu) {
     let sid = uc.arg(0);
+    old_dispatch(uc, sid);
+    let v = uc.reg(0);
+    uc.get_data_mut().rt.old_ret = (sid != OLD_FETCH).then_some(v);
+}
+
+fn old_dispatch(uc: &mut Emu, sid: u32) {
     *uc.get_data_mut().rt.old_calls.entry(sid).or_insert(0) += 1;
 
     if sid == OLD_REGISTER_APP {
@@ -756,14 +805,104 @@ fn h_old_syscall(uc: &mut Emu) {
         uc.ret(w);
         return;
     }
-    if sid == OLD_STR_WIDTH {
+    if sid == OLD_GB2UCS2 {
 
         let frame = uc.arg(1);
-        let (sp, n) = if frame != 0 { (uc.r32(frame + 4), uc.r16(frame + 8) as usize) } else { (0, 0) };
-        let raw = if sp != 0 && n > 0 { uc.mem_read_as_vec(sp as u64, n).unwrap_or_default() } else { Vec::new() };
-        let s: Vec<u8> = raw.into_iter().take_while(|&b| b != 0).collect();
-        let w = crate::api::text::text_width(uc, &s) & 0xFFFF;
-        uc.ret(w);
+        let (dst, src, n) = if frame != 0 {
+            (uc.r32(frame), uc.r32(frame + 4), uc.r16(frame + 8) as usize)
+        } else {
+            (0, 0, 0)
+        };
+        let mut k = 0;
+        if dst != 0 && src != 0 {
+            let raw = uc.cstr(src, n.max(1)).unwrap_or_default();
+            let s = crate::api::text::gb18030_decode(&raw[..raw.len().min(n)]);
+            k = crate::api::fileio::wwrite(uc, dst, &s);
+        }
+        uc.ret(k);
+        return;
+    }
+    if sid == 157 {
+
+        old_gamelib(uc);
+    }
+    if OLD_NOOP.contains(&sid) {
+        uc.ret(0);
+        return;
+    }
+    if sid == 1119 {
+
+        uc.ret(1);
+        return;
+    }
+    if (49..=53).contains(&sid) {
+        old_draw_image(uc, sid);
+        return;
+    }
+    if sid == 100 {
+
+        let frame = uc.arg(1);
+        let (v, buf) = if frame != 0 { (uc.r32(frame), uc.r32(frame + 4)) } else { (0, 0) };
+        if buf != 0 {
+            let mut d = [0xFFu8; 10];
+            for (o, c) in d.iter_mut().zip(v.to_string().bytes()) {
+                *o = c - b'0';
+            }
+            uc.write(buf, &d);
+        }
+        uc.ret(0);
+        return;
+    }
+    if let Some(&(_, tag, name, spec, off, width)) = OLD_FRAME_RET.iter().find(|e| e.0 == sid) {
+        let frame = uc.arg(1);
+        old_forward(uc, tag, name, spec);
+        let v = uc.reg(0);
+        match width {
+            1 => uc.write(frame + off, &[v as u8]),
+            2 => uc.w16(frame + off, v as u16),
+            _ => uc.w32(frame + off, v),
+        }
+        return;
+    }
+    if let Some(&(_, tag, name)) = OLD_DIRECT.iter().find(|e| e.0 == sid) {
+        let v = uc.arg(1);
+        uc.setreg(0, v);
+        match crate::api::lookup(tag, name) {
+            Some(f) => f(uc),
+            None => uc.ret(0),
+        }
+        return;
+    }
+    if sid == 221 {
+
+        let frame = uc.arg(1);
+        crate::api::oldlib::get_render_buffer(uc);
+        let p = uc.reg(0);
+        if frame != 0 {
+            uc.w32(frame, p);
+        }
+        return;
+    }
+    if sid == 1042 {
+
+        let frame = uc.arg(1);
+        let xy = |o: u32| (uc.r16(frame + o) as i16, uc.r16(frame + o + 2) as i16);
+        let ((x, y), (l, t), (r, b)) = (xy(0), xy(4), xy(8));
+        uc.ret(u32::from(frame != 0 && x >= l && x <= r && y >= t && y <= b));
+        return;
+    }
+    if sid == 1108 {
+
+        let frame = uc.arg(1);
+        if frame != 0 {
+            let (x, y) = (uc.r16(frame + 4) as i16 as i32, uc.r16(frame + 6) as i16 as i32);
+            let (s, n, c) = (uc.r32(frame + 8), uc.r16(frame + 12) as usize / 2, uc.r16(frame + 16) as u16);
+            if s != 0 && n > 0 {
+                let b = crate::api::text::gb18030_encode(&crate::api::fileio::wstr(uc, s, n));
+                crate::api::text::draw_bytes(uc, &b, x, y, c, 0);
+            }
+        }
+        uc.ret(0);
         return;
     }
     if let Some(&(_, tag, name, spec)) = OLD_FORWARD.iter().find(|e| e.0 == sid) {
@@ -779,6 +918,7 @@ fn h_old_syscall(uc: &mut Emu) {
     uc.ret(obj);
 }
 
+const G: &str = "GameManagerOldTag";
 const OLD_FORWARD: &[(u32, &str, &str, &str)] = &[
     (183, "VmMemoryManagerTag", "dF_InitMemory", "I"),
     (142, "VmMemoryManagerTag", "mF_GetGMemoryBlockPtr", ""),
@@ -797,6 +937,150 @@ const OLD_FORWARD: &[(u32, &str, &str, &str)] = &[
     (1066, "VmIoManagerTag", "Vm_file_getfilesize", "I"),
 
     (1064, "VmIoManagerTag", "Vm_file_seek", "III"),
+
+    (1055, "VmIoManagerTag", "Vm_file_exist", "II"),
+    (1058, "VmIoManagerTag", "Vm_get_sdcardStatus", ""),
+    (1061, "VmIoManagerTag", "Vm_file_direxist", "II"),
+    (1062, "VmIoManagerTag", "Vm_file_mkdir", "II"),
+    (1049, "VmUcs2StrManagerTag", "VmutStrcpyUcs2", "II"),
+
+    (107, "VmGameLcdManagerTag", "initListener@v3", "IIH"),
+    (110, "VmGameLcdManagerTag", "initTalker", "II"),
+    (151, "VmGameLcdManagerTag", "getTextLine", "II"),
+
+    (13, G, "ToRGB", "BBB"),
+    (22, G, "DrawRect", "IHHHHH"),
+    (24, G, "FillRect", "IHHHHH"),
+    (25, G, "IMG_CreateImageFormRes", "I"),
+    (27, G, "SetClip", "HHHH"),
+    (31, G, "DrawImageWithClipEx", "IIHHHHHH"),
+    (32, G, "DrawImageWithClip", "IHHHHHH"),
+    (33, G, "DrawImageClipAndAlphaEx", "IIHHHHHH"),
+    (34, G, "DrawImageClipAndAlpha", "IHHHHHH"),
+    (36, G, "DrawNumber", "IIHHHHHB"),
+    (37, G, "DrawUI", "IHHHHH"),
+    (40, G, "DrawUIFourXRepeat", "IHHHH"),
+    (42, G, "OldLib_064", "IIHHHHH"),
+    (46, G, "GetFontWidth", ""),
+    (47, G, "GetFontHeight", ""),
+    (66, "VmLcdManagerTag", "VMGetCurrMainScreenImage", ""),
+    (77, G, "OldLib_0b0", ""),
+    (80, G, "OldLib_0b4", "I"),
+    (97, G, "Abs", "H"),
+    (98, G, "Max", "HH"),
+    (99, G, "Min", "HH"),
+    (101, G, "Random", "HH"),
+    (102, G, "Sqrt", "I"),
+    (112, G, "InitSprite", "IHH"),
+    (133, G, "GAME_isKeyDown", "I"),
+    (135, G, "GAME_isKeyHold", "I"),
+    (136, G, "SCREEN_IsPointerHold", ""),
+    (137, G, "SCREEN_IsPointerDown", ""),
+    (138, G, "SCREEN_IsPointerUp", ""),
+    (139, G, "SCREEN_IsPointerDrag", ""),
+    (140, G, "SCREEN_GetPointerX", ""),
+    (141, G, "SCREEN_GetPointerY", ""),
+    (154, G, "initDFPictureLibrary", "II"),
+    (157, G, "initDreamFactoryEngine", ""),
+    (161, G, "DF_ReadShort", "II"),
+    (162, G, "DF_ReadInt", "II"),
+    (163, G, "DF_ReadString", "II"),
+    (165, G, "initDFSpriteLibrary", "IH"),
+    (167, G, "initDFScene", "IIIIIIII"),
+    (168, G, "DF_Cos", "I"),
+    (169, G, "DF_Sin", "I"),
+    (170, G, "DF_Degree", "II"),
+    (171, G, "DF_CollectionTest", "IIII"),
+    (177, G, "initDFMap", "IIIIII"),
+    (181, G, "initDFActor", "IHH"),
+    (182, G, "initDFDataPackage", "IH"),
+    (213, G, "DF_SetDataPackage", "I"),
+    (2003, "VmStdManagerTag", "memset", "IBI"),
+    (2008, "VmStdManagerTag", "strncpy", "III"),
+    (7, "VmLcdManagerTag", "VMCreateImage", "I"),
+    (12, "VmLcdManagerTag", "VM_InvalidateLcd", "IHHHH"),
+    (39, G, "DrawUISingleRepeat", "IHHHH"),
+    (63, G, "OldLib_094", "I"),
+    (65, G, "OldLib_094", "I"),
+    (149, G, "OldLib_094", "I"),
+    (86, G, "NumToZhiFei", "B"),
+    (93, G, "CdRect", "IIIIIIII"),
+    (94, G, "CdRectPoint", "IIIIII"),
+    (95, G, "CdRect2", "IIIIIIII"),
+    (96, G, "CdRectPoint2", "IIIIII"),
+    (134, G, "SCREEN_IsKeyUp", "I"),
+    (150, G, "InitTextBox", "IHHHHH"),
+    (152, G, "GetFontWidth", ""),
+    (153, G, "GetFontHeight", ""),
+    (158, G, "initDFRecord", "IIHH"),
+    (159, G, "initDFWindows", "IIIIII"),
+    (160, G, "DF_GetMemoryBlock", ""),
+    (166, G, "initDFMapVScollBuffer", "IIIIIII"),
+    (172, "VmDFEnginelManagerTag", "GetSceneMapVScollBufferPtr", ""),
+    (176, "VmGameLcdManagerTag", "getTextLine", "II"),
+    (179, G, "initDFMapRenderBuffer", "IIIII"),
+    (180, G, "Get_CurKeyDownState", ""),
+    (189, "VmMemoryManagerTag", "DF_Memory_AttachPointer", "II"),
+
+    (2004, "VmStdManagerTag", "vsprintf", "III"),
+    (2006, "VmStdManagerTag", "rand", ""),
+    (2007, "VmStdManagerTag", "vsprintf", "III"),
+    (2009, "VmStdManagerTag", "strcpy", "II"),
+    (2010, "VmStdManagerTag", "strcat", "II"),
+    (2012, "VmStdManagerTag", "memmove", "III"),
+
+    (2602, "VmBillingManagerTag", "BILLING_GetRemainDay", "II"),
+    (2603, "VmBillingManagerTag", "BILLING_Pay", "III"),
+    (2604, "VmBillingManagerTag", "BILLING_PayMoreTimes", "IIIH"),
+];
+
+const OLD_FRAME_RET: &[(u32, &str, &str, &str, u32, u32)] = &[
+    (2601, "VmBillingManagerTag", "BILLING_GetPayNumByAppId", "II", 8, 2),
+    (2605, "VmBillingManagerTag", "BILLING_IsRegisterBillingInfo", "I", 4, 1),
+    (2606, "VmBillingManagerTag", "BILLING_RegisterBillingInfo", "II", 8, 1),
+    (2607, "VmBillingManagerTag", "BILLING_SetBillingStatus", "II", 8, 1),
+    (2608, "VmBillingManagerTag", "BILLING_GetBillingStatus", "I", 4, 4),
+    (2609, "VmBillingManagerTag", "BILLING_IsNeedPay", "I", 4, 1),
+    (2610, "VmBillingManagerTag", "BILLING_IsInTryStatus", "I", 4, 1),
+];
+
+fn old_draw_image(uc: &mut Emu, sid: u32) {
+    let frame = uc.arg(1);
+    let args = if sid == 53 {
+        let a = old_unpack(uc, frame, "IIHHHHHHHHBH");
+        [a[1], a[6], a[7], a[5], a[9], a[2], a[3]]
+    } else {
+        let a = old_unpack(uc, frame, "IIHH");
+        let (w, h) = crate::gfx::img_wh(uc, a[1]);
+        [a[1], 0, 0, w, h, a[2], a[3]]
+    };
+    if args[0] == 0 {
+        uc.ret(0);
+        return;
+    }
+    for i in 0..4 {
+        uc.setreg(i as u32, args[i]);
+    }
+    let name = if sid == 52 { "DrawImageWithClip" } else { "DrawImageClipAndAlpha" };
+    with_stack_args(uc, &args[4..], G, name);
+}
+
+const OLD_NOOP: &[u32] = &[2, 81, 82, 87, 90, 91, 92, 145, 146, 191, 1018, 1019, 2005];
+
+const OLD_DIRECT: &[(u32, &str, &str)] = &[
+    (108, "VmGameLcdManagerTag", "releaseListener"),
+    (178, "VmDFEnginelManagerTag", "DF_MapRenderBuffer_Windows_Render"),
+    (188, "VmMemoryManagerTag", "dF_Memory_gc"),
+    (10, G, "IMG_GetWidth"),
+    (11, G, "IMG_GetHeight"),
+    (26, G, "IMG_Destory"),
+    (62, G, "OldLib_098"),
+    (64, G, "OldLib_098"),
+    (126, G, "SCREEN_ChangeScreen"),
+    (173, G, "SCREEN_NotifyLoadResource"),
+    (164, G, "DF_GetResourceIDByFileName"),
+    (2002, "VmStdManagerTag", "strlen"),
+    (2011, "VmStdManagerTag", "atoi"),
 ];
 
 fn old_unpack(uc: &Emu, frame: u32, spec: &str) -> Vec<u32> {
@@ -827,11 +1111,16 @@ fn old_unpack(uc: &Emu, frame: u32, spec: &str) -> Vec<u32> {
 fn old_forward(uc: &mut Emu, tag: &str, name: &str, spec: &str) {
     let frame = uc.arg(1);
     let args = old_unpack(uc, frame, spec);
-    for (i, v) in args.iter().take(4).enumerate() {
-        uc.setreg(i as u32, *v);
+
+    for i in 0..4 {
+        uc.setreg(i, args.get(i as usize).copied().unwrap_or(0));
     }
-    let sp = uc.reg_read(unicorn_engine::RegisterARM::SP).unwrap_or(0) as u32;
     let extra: Vec<u32> = args.iter().skip(4).copied().collect();
+    with_stack_args(uc, &extra, tag, name);
+}
+
+fn with_stack_args(uc: &mut Emu, extra: &[u32], tag: &str, name: &str) {
+    let sp = uc.reg_read(unicorn_engine::RegisterARM::SP).unwrap_or(0) as u32;
     let saved = if extra.is_empty() {
         Vec::new()
     } else {
@@ -935,6 +1224,14 @@ fn old_fetch(uc: &mut Emu) {
     let ptr = uc.r32(desc);
     let handle = uc.r32(desc + 4);
     let ln = uc.r32(desc + 8);
+    let is_result = ln <= 8 && (uc.get_data().rt.old_ret == Some(handle) || uc.mem_read_as_vec(handle as u64, 1).is_err());
+    if !is_result {
+        for (i, v) in [ptr, handle, ln].into_iter().enumerate() {
+            uc.setreg(i as u32, v);
+        }
+        crate::api::std_c::memcpy(uc);
+        return;
+    }
 
     if ptr != 0 && ln >= 4 {
         uc.w32(ptr, handle);
@@ -1032,6 +1329,11 @@ pub fn boot(uc: &mut Emu) -> u32 {
     uc.w32(host + 0x00, 0xE51F_F004);
     uc.w32(host + 0x04, tramp);
 
+    uc.w16(machine::FIXED_SYSCALL, 0x4778);
+    uc.w16(machine::FIXED_SYSCALL + 2, 0x46C0);
+    uc.w32(machine::FIXED_SYSCALL + 4, 0xE51F_F004);
+    uc.w32(machine::FIXED_SYSCALL + 8, tramp);
+
     let ro = uc.get_data().ro_base;
     let r = machine::call(uc, ro | 1, &[host]);
 
@@ -1124,10 +1426,6 @@ pub fn change_sub_screen(uc: &mut Emu, scr: u32) {
     rt.screens.push((scr, 0, 1));
     let init = uc.r32(scr + 4 * S_INIT);
     defer(uc, init, vec![0], "screenInit");
-    if uc.get_data().rt.style == Style::Old {
-        let load = uc.r32(scr + 4 * S_LOADRES);
-        defer(uc, load, vec![0], "screenLoadResource");
-    }
 }
 
 fn try_change_screen(uc: &mut Emu) {
@@ -1166,6 +1464,17 @@ pub fn app_stop(uc: &mut Emu) -> u32 {
 }
 
 pub fn frame(uc: &mut Emu, event: u32, data: u32) {
+    let next = std::mem::take(&mut uc.get_data_mut().rt.next_sub_screen);
+    if next != 0 {
+        change_sub_screen(uc, next);
+        pump(uc, 64);
+    }
+    uc.get_data_mut().rt.in_frame = true;
+    frame_inner(uc, event, data);
+    uc.get_data_mut().rt.in_frame = false;
+}
+
+fn frame_inner(uc: &mut Emu, event: u32, data: u32) {
     if uc.get_data().rt.style == Style::Old && live_screens(uc).is_empty() {
 
         let cb0 = uc.get_data().rt.mod_cb0;

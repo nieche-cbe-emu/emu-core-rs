@@ -36,6 +36,8 @@ void nieche_set_touch(NiecheSession *s, int32_t x, int32_t y, int32_t state);
 
 void nieche_soft_key(NiecheSession *s, int32_t side);
 
+int32_t nieche_input_reply(NiecheSession *s, const char *text);
+
 uint32_t nieche_nonblank(NiecheSession *s);
 uint32_t nieche_screens(NiecheSession *s);
 

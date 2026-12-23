@@ -15,8 +15,8 @@ pub fn memcmp(uc: &mut Emu) {
         uc.ret(0);
         return;
     }
-    let a = uc.mem_read_as_vec(uc.arg(0) as u64, n).unwrap_or_default();
-    let b = uc.mem_read_as_vec(uc.arg(1) as u64, n).unwrap_or_default();
+    let a = uc.read_guest(uc.arg(0), n).unwrap_or_default();
+    let b = uc.read_guest(uc.arg(1), n).unwrap_or_default();
     uc.ret(match a.cmp(&b) {
         std::cmp::Ordering::Equal => 0,
         std::cmp::Ordering::Greater => 1,

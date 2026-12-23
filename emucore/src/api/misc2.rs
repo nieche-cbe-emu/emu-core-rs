@@ -90,21 +90,6 @@ pub fn draw_line_ex(uc: &mut Emu) {
     uc.ret(1);
 }
 
-pub fn softkey_bar(uc: &mut Emu) {
-    let (w, h) = {
-        let g = &uc.get_data().rt.gfx;
-        (g.w as i32, g.h as i32)
-    };
-    gfx::fill_rect(uc, 0, h - 20, w, 20, 0x2104);
-    uc.ret(0);
-}
-
-pub fn win_title(uc: &mut Emu) {
-    let w = uc.get_data().rt.gfx.w as i32;
-    gfx::fill_rect(uc, 0, 0, w, 20, 0x39C7);
-    uc.ret(0);
-}
-
 pub fn fill_rect_with_image(uc: &mut Emu) {
     let (x, y, w, h) = (
         s16(uc.arg(0)),
@@ -154,7 +139,7 @@ pub fn format_string(uc: &mut Emu) {
 }
 
 pub fn draw_rect(uc: &mut Emu) {
-    let (r0, r1, color) = (uc.arg(0), uc.arg(1), uc.arg(2) as u16);
+    let (r0, r1, color) = (super::gfx_api::pt_arg(uc, 0), super::gfx_api::pt_arg(uc, 1), uc.arg(2) as u16);
     let (l, t) = (s16(r0 & 0xFFFF), s16(r0 >> 16));
     let (rr, b) = (s16(r1 & 0xFFFF), s16(r1 >> 16));
     let (w, h) = (rr - l + 1, b - t + 1);

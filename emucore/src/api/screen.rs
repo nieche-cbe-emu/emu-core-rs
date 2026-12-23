@@ -36,9 +36,12 @@ pub fn is_key_hold(uc: &mut Emu) {
 }
 
 pub fn cur_key_state(uc: &mut Emu) {
+
     let bits = uc.get_data().rt.keys_down;
-    uc.ret(bits);
+    uc.ret(if bits & OK_BOTH == OK_BOTH { bits & !0x20 } else { bits });
 }
+
+const OK_BOTH: u32 = 0x4020;
 
 pub fn zero(uc: &mut Emu) {
     uc.ret(0);

@@ -70,7 +70,7 @@ pub fn remalloc_big(uc: &mut Emu) {
     uc.ret(p);
 }
 
-fn gblock_ptr(uc: &mut Emu) -> u32 {
+pub fn gblock_ptr(uc: &mut Emu) -> u32 {
     let cur = uc.get_data().rt.gblock;
     if cur != 0 {
         return cur;

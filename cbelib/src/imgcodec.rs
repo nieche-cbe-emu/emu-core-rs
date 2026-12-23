@@ -29,7 +29,12 @@ pub struct Image {
     pub index: Option<Vec<u8>>,
 }
 
-fn lzw(data: &[u8], min_code_size: u8) -> Vec<u8> {
+const MAX_PIXELS: usize = 1 << 24;
+
+fn lzw(data: &[u8], min_code_size: u8, want: usize) -> Vec<u8> {
+    if min_code_size > 11 {
+        return Vec::new();
+    }
     let clear = 1usize << min_code_size;
     let end = clear + 1;
     let mut code_size = min_code_size as usize + 1;
@@ -44,7 +49,7 @@ fn lzw(data: &[u8], min_code_size: u8) -> Vec<u8> {
     let mut prev: Option<Vec<u8>> = None;
     let mut bitpos = 0usize;
     let nbits = data.len() * 8;
-    while bitpos + code_size <= nbits {
+    while bitpos + code_size <= nbits && out.len() < want {
         let byte = bitpos >> 3;
         let mut chunk = 0u32;
         for k in 0..3 {
@@ -73,7 +78,7 @@ fn lzw(data: &[u8], min_code_size: u8) -> Vec<u8> {
             break;
         };
         out.extend_from_slice(&entry);
-        if let Some(p) = &prev {
+        if let Some(p) = prev.as_ref().filter(|_| dic.len() < 4096) {
             let mut n = p.clone();
             n.push(entry[0]);
             dic.push(n);
@@ -206,11 +211,14 @@ pub fn decode_gif_variant(p: &[u8]) -> R<Image> {
             let mcs = p[o];
             o += 1;
             let (data, _no) = blocks(p, o);
-            let mut idx = lzw(&data, mcs);
+            let want = w * h;
+            if want > MAX_PIXELS {
+                return Err(ierr!("图片尺寸不合理：{w}x{h}"));
+            }
+            let mut idx = lzw(&data, mcs, want);
             if lflags & 0x40 != 0 {
                 idx = deinterlace(&idx, w, h);
             }
-            let want = w * h;
             let mut rgb565: Vec<u16> = idx
                 .iter()
                 .take(want)
@@ -285,6 +293,9 @@ pub fn decode_png(data: &[u8]) -> R<Image> {
                 }
                 w = u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as usize;
                 h = u32::from_be_bytes([body[4], body[5], body[6], body[7]]) as usize;
+                if w.saturating_mul(h) > MAX_PIXELS {
+                    return Err(ierr!("图片尺寸不合理：{w}x{h}"));
+                }
                 depth = body[8];
                 ctype = body[9];
                 if body[12] != 0 {
@@ -306,7 +317,7 @@ pub fn decode_png(data: &[u8]) -> R<Image> {
     if game && !game_pal.is_empty() {
         plte = &game_pal;
     }
-    let raw = miniz_oxide::inflate::decompress_to_vec_zlib(&idat)
+    let raw = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&idat, 5 * MAX_PIXELS)
         .map_err(|e| ierr!("IDAT 解压失败: {e:?}"))?;
 
     let chans: usize = match ctype {
@@ -433,6 +444,9 @@ pub fn decode(entry: &[u8]) -> Option<Image> {
         0 => {
             let w = u16be(entry, 1) as usize;
             let h = u16be(entry, 3) as usize;
+            if w * h > MAX_PIXELS {
+                return None;
+            }
             let mut rgb565 = Vec::with_capacity(w * h);
             for i in 0..w * h {
                 rgb565.push(u16le(entry, 8 + i * 2));

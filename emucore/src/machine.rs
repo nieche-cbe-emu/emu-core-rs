@@ -104,6 +104,8 @@ pub const CALL_LOG_CAP: usize = 4096;
 pub struct State {
     pub le: bool,
     pub ro_base: u32,
+
+    pub fixed_base: bool,
     pub ro_size: u32,
     pub rw_base: u32,
     pub rw_size: u32,
@@ -167,6 +169,8 @@ pub trait Mach {
     fn cstr(&self, a: u32, maxlen: usize) -> Option<Vec<u8>>;
 
     fn read_upto(&self, a: u32, n: usize) -> Vec<u8>;
+
+    fn read_guest(&self, a: u32, n: usize) -> Result<Vec<u8>, ()>;
 
     fn reg(&self, i: u32) -> u32;
     fn setreg(&mut self, i: u32, v: u32);
@@ -263,6 +267,13 @@ impl Mach for Emu<'_> {
         Some(out)
     }
 
+    fn read_guest(&self, a: u32, n: usize) -> Result<Vec<u8>, ()> {
+        if n > 0x100_0000 {
+            return Err(());
+        }
+        self.mem_read_as_vec(a as u64, n).map_err(|_| ())
+    }
+
     fn read_upto(&self, a: u32, n: usize) -> Vec<u8> {
         if a == 0 {
             return Vec::new();
@@ -321,6 +332,7 @@ pub fn build(m: &cbelib::CbeModule) -> Result<Emu<'static>, String> {
     let st = State {
         le,
         ro_base: p.ro_base,
+        fixed_base: m.load_base != 0,
         ro_size: p.ro_size,
         rw_base: p.rw_base,
         rw_size: p.rw_size,
@@ -437,8 +449,11 @@ fn map_memory(uc: &mut Emu, m: &cbelib::CbeModule, p: &crate::mem::Placement) ->
     .map_err(e)?;
 
     uc.mem_map(0, NULL_GUARD as u64, Prot::ALL).map_err(e)?;
+    uc.mem_map((FIXED_SYSCALL & !(PAGE - 1)) as u64, PAGE as u64, Prot::READ | Prot::EXEC).map_err(e)?;
     Ok(())
 }
+
+pub const FIXED_SYSCALL: u32 = 0x0400_3454;
 
 fn install_hooks(uc: &mut Emu) -> Result<(), String> {
     let e = |x: unicorn_engine::uc_error| format!("{x:?}");
@@ -855,6 +870,8 @@ mod tests {
             res: None,
             packages: Vec::new(),
             res_off: 0,
+            screen: (240, 400),
+            screen_fixed: false,
         }
     }
 
