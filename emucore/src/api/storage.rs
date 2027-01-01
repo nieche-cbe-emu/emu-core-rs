@@ -4,20 +4,20 @@ use std::path::PathBuf;
 
 use crate::machine::{Emu, Mach};
 
-fn safe(name: &str) -> String {
+pub fn safe(name: &str) -> String {
     let s: String = name
         .chars()
         .map(|c| if "/\\:*?\"<>|".contains(c) { '_' } else { c })
         .collect();
     let s = s.trim().to_string();
-    if s.is_empty() {
+    if s.trim_matches('.').is_empty() {
         "unnamed".into()
     } else {
         s
     }
 }
 
-fn home() -> PathBuf {
+pub fn home() -> PathBuf {
     match std::env::var("NIECHE_HOME").or_else(|_| std::env::var("NICAI_HOME")) {
         Ok(v) if !v.is_empty() => PathBuf::from(v),
 
@@ -37,7 +37,7 @@ pub fn storage_date(uc: &mut Emu) {
 
 pub fn storage_io(uc: &mut Emu, name: u32, buf: u32, n: u32, write: bool) -> u32 {
     let raw = uc.cstr(name, 256).unwrap_or_else(|| b"save".to_vec());
-    let name = String::from_utf8_lossy(&raw).to_string();
+    let name = crate::api::text::gb18030_decode(&raw);
     let module = uc.get_data().rt.module_name.clone();
     let path = save_path(&module, &name);
 
@@ -70,7 +70,7 @@ pub fn storage_io(uc: &mut Emu, name: u32, buf: u32, n: u32, write: bool) -> u32
         .and_then(|f| Read::take(f, n as u64).read_to_end(&mut d))
         .is_ok();
 
-    if buf != 0 && n != 0 {
+    if buf != 0 && n != 0 && n <= 0x100_0000 {
         let mut v = d.clone();
         v.resize(n as usize, 0);
         uc.write(buf, &v);
@@ -107,7 +107,7 @@ pub fn nv_read_at(uc: &mut Emu, off: u32, buf: u32, n: u32, okp: u32) -> u32 {
     let (off, n) = (off as usize, n as usize);
     let mut ok = 0u8;
     if let Some(blob) = nv_blob(&nv_path(uc)) {
-        if buf != 0 && off + n <= NV_SIZE {
+        if buf != 0 && off.saturating_add(n) <= NV_SIZE {
             uc.write(buf, &blob[off..off + n]);
             ok = 1;
         }
@@ -125,7 +125,7 @@ pub fn nv_record(uc: &Emu, off: usize, n: usize) -> Option<Vec<u8>> {
 pub fn nv_write_at(uc: &mut Emu, off: u32, buf: u32, n: u32, okp: u32) -> u32 {
     let (off, n) = (off as usize, n as usize);
     let mut ok = 0u8;
-    if buf != 0 && off + n <= NV_SIZE {
+    if buf != 0 && off.saturating_add(n) <= NV_SIZE {
         let path = nv_path(uc);
         let mut blob = nv_blob(&path).unwrap_or_else(|| vec![0; NV_SIZE]);
         if let Ok(data) = uc.read_guest(buf, n) {
@@ -133,7 +133,9 @@ pub fn nv_write_at(uc: &mut Emu, off: u32, buf: u32, n: u32, okp: u32) -> u32 {
             if let Some(d) = path.parent() {
                 let _ = std::fs::create_dir_all(d);
             }
-            if std::fs::write(&path, &blob).is_ok() {
+
+            let tmp = path.with_extension("tmp");
+            if std::fs::write(&tmp, &blob).and_then(|_| std::fs::rename(&tmp, &path)).is_ok() {
                 ok = 1;
             }
         }

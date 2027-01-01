@@ -3,8 +3,6 @@ use std::collections::BTreeMap;
 
 use crate::machine::{Emu, Mach};
 
-pub const MAX_LIST: usize = 200;
-
 #[derive(Default)]
 pub struct Cheat {
     width: u32,
@@ -67,7 +65,10 @@ impl Cheat {
         } else if let Some(c) = self.cands.take() {
             let kept: Vec<u32> = c
                 .into_iter()
-                .filter(|&a| uc.mem_read_as_vec(a as u64, w).map(|b| b == pat).unwrap_or(false))
+                .filter(|&a| {
+                    let mut b = [0u8; 4];
+                    uc.mem_read(a as u64, &mut b[..w]).is_ok() && b[..w] == pat[..]
+                })
                 .collect();
             self.cands = Some(kept);
         }

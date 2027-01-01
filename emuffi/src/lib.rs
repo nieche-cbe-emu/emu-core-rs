@@ -8,6 +8,13 @@ pub struct Session {
     inner: Inner,
 }
 
+impl Session {
+
+    pub fn set_clock(&mut self, secs: u64, up_ms: u64, seed: u32) {
+        self.inner.set_clock(secs, up_ms, seed);
+    }
+}
+
 fn to_str<'a>(p: *const c_char) -> Option<&'a str> {
     if p.is_null() {
         return None;
@@ -27,7 +34,8 @@ unsafe fn emit(b: &[u8], out: *mut u8, cap: usize) -> usize {
 pub unsafe extern "C" fn nieche_open(path: *const c_char) -> *mut Session {
     let r = catch_unwind(AssertUnwindSafe(|| {
         let p = to_str(path)?;
-        let inner = Inner::open(p).ok()?;
+        let mut inner = Inner::open(p).ok()?;
+        inner.use_wall_clock();
         Some(Box::into_raw(Box::new(Session { inner })))
     }));
     match r {

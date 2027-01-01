@@ -15,12 +15,9 @@ fn w16(uc: &mut Emu, a: u32, v: i32) {
     uc.w16(a, v as u16);
 }
 
-fn alloc(uc: &mut Emu, size: u32) -> u32 {
-    let p = uc.get_data_mut().heap.alloc(size.max(4), "DF_Sprite", false).unwrap_or(0);
-    if p != 0 {
-        crate::api::fill(uc, p, 0, size.max(4));
-    }
-    p
+fn alloc(uc: &mut Emu, blk: u32, size: u32) -> u32 {
+    let p = if blk != 0 { crate::api::mem::pool_alloc(uc, blk, size) } else { 0 };
+    if p != 0 { p } else { crate::api::mem::gblock_alloc(uc, size) }
 }
 
 pub fn init_sprite(uc: &mut Emu) {
@@ -72,7 +69,7 @@ fn stream_at(uc: &Emu, p: u32) -> Vec<u8> {
 }
 
 fn load(uc: &mut Emu) {
-    let (s, id) = (uc.arg(0), uc.arg(2));
+    let (s, blk, id) = (uc.arg(0), uc.arg(1), uc.arg(2));
     let raw = if id >= 0x1_0000 {
         stream_at(uc, id)
     } else {
@@ -87,14 +84,14 @@ fn load(uc: &mut Emu) {
         pos += 2;
         v
     };
-    let data = alloc(uc, 16);
+    let data = alloc(uc, blk, 16);
     uc.w32(s + 8, data);
     let np = rd() & 0xFF;
     uc.write(data, &[np as u8]);
-    let pics = alloc(uc, 4 * np as u32);
+    let pics = alloc(uc, blk, 4 * np as u32);
     uc.w32(data + 4, pics);
     for i in 0..np as u32 {
-        let e = alloc(uc, 8);
+        let e = alloc(uc, blk, 8);
         for k in 0..4 {
             let v = rd();
             w16(uc, e + 2 * k, v);
@@ -103,20 +100,20 @@ fn load(uc: &mut Emu) {
     }
     let nf = rd() & 0xFF;
     uc.write(data + 2, &[nf as u8]);
-    let frames = alloc(uc, 4 * nf as u32);
+    let frames = alloc(uc, blk, 4 * nf as u32);
     uc.w32(data + 8, frames);
     for i in 0..nf as u32 {
-        let fr = alloc(uc, 28);
+        let fr = alloc(uc, blk, 28);
         for k in 0..10 {
             let v = rd();
             w16(uc, fr + 2 * k, v);
         }
         let nparts = rd() & 0xFF;
         uc.write(fr + 20, &[nparts as u8]);
-        let parts = alloc(uc, 4 * nparts as u32);
+        let parts = alloc(uc, blk, 4 * nparts as u32);
         uc.w32(fr + 24, parts);
         for j in 0..nparts as u32 {
-            let pt = alloc(uc, 6);
+            let pt = alloc(uc, blk, 6);
             let pic = rd();
             uc.write(pt, &[pic as u8]);
             let dx = rd();
@@ -129,13 +126,13 @@ fn load(uc: &mut Emu) {
     }
     let na = rd() & 0xFF;
     uc.write(data + 1, &[na as u8]);
-    let acts = alloc(uc, 4 * na as u32);
+    let acts = alloc(uc, blk, 4 * na as u32);
     uc.w32(data + 12, acts);
     for i in 0..na as u32 {
-        let a = alloc(uc, 8);
+        let a = alloc(uc, blk, 8);
         let n = rd() & 0xFF;
         uc.write(a, &[n as u8]);
-        let seq = alloc(uc, n as u32);
+        let seq = alloc(uc, blk, n as u32);
         uc.w32(a + 4, seq);
         for j in 0..n as u32 {
             let v = rd();
@@ -247,9 +244,9 @@ fn get_rect(uc: &mut Emu) {
 
 pub fn init_sprite_library(uc: &mut Emu) {
     let (lib, n) = (uc.arg(0), s16(uc.arg(1) as i32).max(0) as u32);
-    let ids = alloc(uc, 2 * n);
+    let ids = alloc(uc, 0, 2 * n);
     uc.w32(lib + 4, ids);
-    let sprites = alloc(uc, 40 * n);
+    let sprites = alloc(uc, 0, 40 * n);
     uc.w32(lib + 8, sprites);
     w16(uc, lib + 12, 0);
     w16(uc, lib, n as i32);
@@ -288,8 +285,9 @@ fn lib_add(uc: &mut Emu) {
     uc.setreg(1, 0);
     uc.setreg(2, 0);
     init_sprite(uc);
+    let blk = crate::api::mem::gblock_ptr(uc);
     uc.setreg(0, sp);
-    uc.setreg(1, 0);
+    uc.setreg(1, blk);
     uc.setreg(2, id);
     load(uc);
     w16(uc, ids + 2 * n as u32, id as i32);

@@ -25,9 +25,7 @@ def _candidates():
         here,
         root,
         os.path.join(root, "lib"),
-        os.path.join(root, "rust", "target", "release"),
-        os.path.join(os.environ.get("CARGO_TARGET_DIR", ""), "release"),
-        os.path.join(os.path.expanduser("~"), ".cache", "nieche-rust", "release"),
+        os.path.join(os.environ.get("CARGO_TARGET_DIR") or os.path.join(root, "target"), "release"),
     ]
     for d in dirs:
         if not d:
@@ -158,6 +156,9 @@ class NiecheSession:
         if self._buf is None:
             self._buf = (ctypes.c_ubyte * (320 * 480 * 2))()
         n = self.lib.nieche_step(self.h, self._buf, len(self._buf))
+        if n > len(self._buf):
+            self._buf = (ctypes.c_ubyte * n)()
+            return b""
         return bytes(memoryview(self._buf)[:n])
 
     def _take(self, fn):
@@ -179,9 +180,6 @@ class NiecheSession:
                 out.append(json.loads(line))
             except ValueError:
                 out.append({"kind": "log", "text": line})
-        for e in out:
-            if e.get("kind") == "exit":
-                self.alive = False
         return out
 
     def take_events_json(self):

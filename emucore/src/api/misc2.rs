@@ -11,6 +11,14 @@ fn s16(v: u32) -> i32 {
     }
 }
 
+pub fn swap_short(uc: &mut Emu) {
+    let (a, b) = (uc.arg(0), uc.arg(1));
+    let (x, y) = (uc.r16(a), uc.r16(b));
+    uc.w16(a, y);
+    uc.w16(b, x);
+    uc.ret(a);
+}
+
 pub fn get_tick(uc: &mut Emu) {
     let n = uc.get_data().same_trap;
     {
@@ -28,7 +36,8 @@ pub fn get_tick(uc: &mut Emu) {
 pub fn current_time(uc: &mut Emu) {
     let p = uc.arg(0);
     if p != 0 {
-        for (i, v) in [2013u32, 1, 1, 0, 0, 0].into_iter().enumerate() {
+        let real = if uc.get_data().rt.wall { crate::clock::local() } else { None };
+        for (i, v) in real.unwrap_or([2013, 1, 1, 0, 0, 0]).into_iter().enumerate() {
             uc.w32(p + 4 * i as u32, v);
         }
     }
@@ -36,7 +45,6 @@ pub fn current_time(uc: &mut Emu) {
 }
 
 pub fn invalidate(uc: &mut Emu) {
-    uc.get_data_mut().rt.frames += 1;
     uc.get_data_mut().rt.gfx.frames += 1;
     uc.ret(0);
 }
@@ -67,13 +75,20 @@ pub fn draw_rect_ex(uc: &mut Emu) {
 }
 
 pub fn draw_line_ex(uc: &mut Emu) {
-    let (x1, y1, x2, y2) = (
-        uc.arg(0) as i32,
-        uc.arg(1) as i32,
-        uc.arg(2) as i32,
-        uc.arg(3) as i32,
-    );
+
+    let p = [0, 1, 2, 3].map(|i| (uc.arg(i) as i32).clamp(-0x8000, 0x7FFF));
     let c = uc.arg(4) as u16;
+    line(uc, p, c);
+    uc.ret(1);
+}
+
+pub fn draw_line(uc: &mut Emu) {
+    let (a, b, c) = (uc.arg(0), uc.arg(1), uc.arg(2) as u16);
+    line(uc, [a as i16, (a >> 16) as i16, b as i16, (b >> 16) as i16].map(i32::from), c);
+    uc.ret(1);
+}
+
+fn line(uc: &mut Emu, [x1, y1, x2, y2]: [i32; 4], c: u16) {
     if y1 == y2 {
         gfx::fill_rect(uc, x1.min(x2), y1, (x2 - x1).abs() + 1, 1, c);
     } else if x1 == x2 {
@@ -82,58 +97,55 @@ pub fn draw_line_ex(uc: &mut Emu) {
         let (dx, dy) = (x2 - x1, y2 - y1);
         let n = dx.abs().max(dy.abs()).max(1);
         for i in 0..=n {
-            let px = x1 + dx * i / n;
-            let py = y1 + dy * i / n;
+            let at = |d: i32| (d as i64 * i as i64 / n as i64) as i32;
+            let (px, py) = (x1 + at(dx), y1 + at(dy));
             gfx::fill_rect(uc, px, py, 1, 1, c);
         }
+    }
+}
+
+pub fn fill_rect_with_image(uc: &mut Emu) {
+    let screen = uc.get_data().rt.gfx.img;
+    fill_with_image(uc, screen, 0);
+}
+
+pub fn fill_rect_with_image_ex(uc: &mut Emu) {
+    let dst = match uc.arg(0) {
+        0 => uc.get_data().rt.gfx.img,
+        p => p,
+    };
+    fill_with_image(uc, dst, 1);
+}
+
+fn fill_with_image(uc: &mut Emu, dst: u32, k: u32) {
+    let a = |i: u32| s16(uc.arg(k + i));
+    let (x, y, w, h) = (a(0), a(1), a(2), a(3));
+    let img = uc.arg(k + 4);
+    if img != 0 && uc.r32(img) != 0 && w > 0 && h > 0 {
+        gfx::tile(uc, img, dst, x, y, w, h);
     }
     uc.ret(1);
 }
 
-pub fn fill_rect_with_image(uc: &mut Emu) {
-    let (x, y, w, h) = (
-        s16(uc.arg(0)),
-        s16(uc.arg(1)),
-        s16(uc.arg(2)),
-        s16(uc.arg(3)),
-    );
-    let img = uc.arg(4);
-    if img == 0 || uc.r32(img) == 0 || w <= 0 || h <= 0 {
-        uc.ret(0);
-        return;
-    }
-    let (iw, ih) = crate::gfx::img_wh(uc, img);
-    let (iw, ih) = (iw as i32, ih as i32);
-    if iw <= 0 || ih <= 0 {
-        uc.ret(0);
-        return;
-    }
-    let screen = uc.get_data().rt.gfx.img;
-    let mut yy = y;
-    while yy < y + h {
-        let mut xx = x;
-        while xx < x + w {
-            let cw = iw.min(x + w - xx);
-            let ch = ih.min(y + h - yy);
-            gfx::blit(uc, img, screen, xx, yy, Some(cw), Some(ch), 0, 0, false);
-            xx += iw;
-        }
-        yy += ih;
-    }
-    uc.ret(0);
-}
-
 pub fn format_string(uc: &mut Emu) {
-    let s = crate::api::printf::vm_printf(uc, uc.arg(0), 1);
-    let p = uc
-        .get_data_mut()
-        .heap
-        .alloc(s.len() as u32 + 1, "fmtstr", false)
-        .unwrap_or(0);
+    const KEY: &str = "DreamFactoryCharBuffer";
+    const ROOM: u32 = 1024;
+    let fmt = uc.arg(0);
+    let mut s = if fmt != 0 { crate::api::printf::vm_printf(uc, fmt, 1) } else { Vec::new() };
+    s.truncate(0x3FD);
+    s.resize(ROOM as usize, 0);
+    let p = match uc.get_data().rt.host_bufs.get(KEY).copied() {
+        Some(p) => p,
+        None => {
+            let p = uc.get_data_mut().heap.alloc(ROOM, KEY, false).unwrap_or(0);
+            if p != 0 {
+                uc.get_data_mut().rt.host_bufs.insert(KEY, p);
+            }
+            p
+        }
+    };
     if p != 0 {
-        let mut v = s;
-        v.push(0);
-        uc.write(p, &v);
+        uc.write(p, &s);
     }
     uc.ret(p);
 }

@@ -20,16 +20,15 @@ type R<T> = std::result::Result<T, ImgError>;
 pub struct Image {
     pub width: usize,
     pub height: usize,
-    pub rgb565: Vec<u16>,
 
-    pub transparent: Option<u8>,
+    pub rgb565: Vec<u16>,
 
     pub alpha: Option<Vec<u8>>,
 
-    pub index: Option<Vec<u8>>,
+    pub kind: u8,
 }
 
-const MAX_PIXELS: usize = 1 << 24;
+const MAX_PIXELS: usize = 1 << 22;
 
 fn lzw(data: &[u8], min_code_size: u8, want: usize) -> Vec<u8> {
     if min_code_size > 11 {
@@ -38,15 +37,10 @@ fn lzw(data: &[u8], min_code_size: u8, want: usize) -> Vec<u8> {
     let clear = 1usize << min_code_size;
     let end = clear + 1;
     let mut code_size = min_code_size as usize + 1;
-    let fresh = || -> Vec<Vec<u8>> {
-        let mut d: Vec<Vec<u8>> = (0..clear).map(|i| vec![i as u8]).collect();
-        d.push(Vec::new());
-        d.push(Vec::new());
-        d
-    };
-    let mut dic = fresh();
-    let mut out: Vec<u8> = Vec::new();
-    let mut prev: Option<Vec<u8>> = None;
+
+    let mut dic: Vec<(usize, usize)> = Vec::new();
+    let mut out: Vec<u8> = Vec::with_capacity(want.min(1 << 20));
+    let mut prev: Option<(usize, usize)> = None;
     let mut bitpos = 0usize;
     let nbits = data.len() * 8;
     while bitpos + code_size <= nbits && out.len() < want {
@@ -60,7 +54,7 @@ fn lzw(data: &[u8], min_code_size: u8, want: usize) -> Vec<u8> {
         let code = ((chunk >> (bitpos & 7)) & ((1u32 << code_size) - 1)) as usize;
         bitpos += code_size;
         if code == clear {
-            dic = fresh();
+            dic.clear();
             code_size = min_code_size as usize + 1;
             prev = None;
             continue;
@@ -68,25 +62,24 @@ fn lzw(data: &[u8], min_code_size: u8, want: usize) -> Vec<u8> {
         if code == end {
             break;
         }
-        let entry: Vec<u8> = if code < dic.len() {
-            dic[code].clone()
-        } else if let Some(p) = &prev {
-            let mut e = p.clone();
-            e.push(p[0]);
-            e
+        let at = out.len();
+        if code < clear {
+            out.push(code as u8);
+        } else if let Some(&(o, n)) = dic.get(code - clear - 2) {
+            out.extend_from_within(o..o + n);
+        } else if let Some((o, n)) = prev {
+            out.extend_from_within(o..o + n);
+            out.push(out[o]);
         } else {
             break;
-        };
-        out.extend_from_slice(&entry);
-        if let Some(p) = prev.as_ref().filter(|_| dic.len() < 4096) {
-            let mut n = p.clone();
-            n.push(entry[0]);
-            dic.push(n);
-            if dic.len() == (1usize << code_size) && code_size < 12 {
+        }
+        if let Some((o, n)) = prev.filter(|_| dic.len() + clear + 2 < 4096) {
+            dic.push((o, n + 1));
+            if dic.len() + clear + 2 == (1usize << code_size) && code_size < 12 {
                 code_size += 1;
             }
         }
-        prev = Some(entry);
+        prev = Some((at, out.len() - at));
     }
     out
 }
@@ -222,19 +215,10 @@ pub fn decode_gif_variant(p: &[u8]) -> R<Image> {
             let mut rgb565: Vec<u16> = idx
                 .iter()
                 .take(want)
-                .map(|&i| *palette.get(i as usize).unwrap_or(&0))
+                .map(|&i| if transparent == Some(i) { 0 } else { *palette.get(i as usize).unwrap_or(&0) })
                 .collect();
             rgb565.resize(want, 0);
-            let mut index: Vec<u8> = idx.iter().copied().take(want).collect();
-            index.resize(want, 0);
-            return Ok(Image {
-                width: w,
-                height: h,
-                rgb565,
-                transparent,
-                alpha: None,
-                index: Some(index),
-            });
+            return Ok(Image { width: w, height: h, rgb565, alpha: None, kind: 1 });
         } else if b == 0x3B {
             break;
         } else {
@@ -269,11 +253,11 @@ pub fn decode_png(data: &[u8]) -> R<Image> {
     let mut trns: &[u8] = &[];
     let (mut w, mut h, mut depth, mut ctype) = (0usize, 0usize, 0u8, 0u8);
     let mut have_ihdr = false;
-    while o + 8 <= data.len() {
+    while o <= data.len() - 8 {
         let ln = u32::from_be_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]) as usize;
         let tag = &data[o + 4..o + 8];
         if game && tag == b"PLTE" {
-            let n = ln / 3;
+            let n = (ln / 3).min(256);
             game_pal.clear();
             for i in 0..n {
                 let at = o + 8 + 2 * i;
@@ -284,7 +268,7 @@ pub fn decode_png(data: &[u8]) -> R<Image> {
             continue;
         }
         let body = data
-            .get(o + 8..(o + 8 + ln).min(data.len()))
+            .get(o + 8..(o + 8).saturating_add(ln).min(data.len()))
             .unwrap_or(&[]);
         match tag {
             b"IHDR" => {
@@ -293,7 +277,7 @@ pub fn decode_png(data: &[u8]) -> R<Image> {
                 }
                 w = u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as usize;
                 h = u32::from_be_bytes([body[4], body[5], body[6], body[7]]) as usize;
-                if w.saturating_mul(h) > MAX_PIXELS {
+                if w == 0 || h == 0 || w.saturating_mul(h) > MAX_PIXELS {
                     return Err(ierr!("图片尺寸不合理：{w}x{h}"));
                 }
                 depth = body[8];
@@ -309,7 +293,7 @@ pub fn decode_png(data: &[u8]) -> R<Image> {
             b"IEND" => break,
             _ => {}
         }
-        o += 12 + ln;
+        o = o.saturating_add(ln.saturating_add(12));
     }
     if !have_ihdr {
         return Err(ierr!("PNG 缺少 IHDR"));
@@ -405,7 +389,7 @@ pub fn decode_png(data: &[u8]) -> R<Image> {
                 };
                 let (r, g, bl) = *pal.get(idx).unwrap_or(&(0, 0, 0));
                 rgb565.push(to565(r, g, bl));
-                alpha.push(if *pal_a.get(idx).unwrap_or(&255) < 128 { 1 } else { 0 });
+                alpha.push(*pal_a.get(idx).unwrap_or(&255));
             }
         }
     } else {
@@ -421,19 +405,18 @@ pub fn decode_png(data: &[u8]) -> R<Image> {
                     _ => (g0(0), g0(1), g0(2), g0(3)),
                 };
                 rgb565.push(to565(r, g, bl));
-                alpha.push(if a < 128 { 1 } else { 0 });
+                alpha.push(a);
             }
         }
     }
-    let any_alpha = alpha.iter().any(|&a| a != 0);
-    Ok(Image {
-        width: w,
-        height: h,
-        rgb565,
-        transparent: None,
-        alpha: if any_alpha { Some(alpha) } else { None },
-        index: None,
-    })
+    let plane = matches!(ctype, 4 | 6) || (ctype == 3 && trns.iter().any(|&a| a != 0 && a != 255));
+    if !plane && alpha.contains(&0) {
+
+        for (p, &a) in rgb565.iter_mut().zip(&alpha) {
+            *p = if a == 0 { 0 } else { (*p).max(1) };
+        }
+    }
+    Ok(Image { width: w, height: h, rgb565, alpha: plane.then_some(alpha), kind: 3 })
 }
 
 pub fn decode(entry: &[u8]) -> Option<Image> {
@@ -451,14 +434,7 @@ pub fn decode(entry: &[u8]) -> Option<Image> {
             for i in 0..w * h {
                 rgb565.push(u16le(entry, 8 + i * 2));
             }
-            Some(Image {
-                width: w,
-                height: h,
-                rgb565,
-                transparent: None,
-                alpha: None,
-                index: None,
-            })
+            Some(Image { width: w, height: h, rgb565, alpha: None, kind: 0 })
         }
         1 => decode_gif_variant(&entry[1..]).ok(),
         3 => {
@@ -469,5 +445,46 @@ pub fn decode(entry: &[u8]) -> Option<Image> {
             }
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pack(codes: &[(u32, u32)]) -> Vec<u8> {
+        let (mut out, mut acc, mut n) = (Vec::new(), 0u64, 0u32);
+        for &(c, w) in codes {
+            acc |= (c as u64) << n;
+            n += w;
+            while n >= 8 {
+                out.push(acc as u8);
+                acc >>= 8;
+                n -= 8;
+            }
+        }
+        out.push(acc as u8);
+        out
+    }
+
+    #[test]
+    fn lzw_literals_matches_and_kwkwk() {
+
+        let d = pack(&[(4, 3), (1, 3), (1, 3), (7, 3), (2, 4), (5, 4)]);
+        assert_eq!(lzw(&d, 2, 100), [1, 1, 1, 1, 2]);
+        assert!(lzw(&d, 12, 100).is_empty());
+        assert!(lzw(&[0xFF; 64], 2, 100).is_empty());
+    }
+
+    #[test]
+    fn broken_png_neither_hangs_nor_allocates() {
+        let mut d = b"\x89PNG\r\n\x1a\n".to_vec();
+        d.extend([0xFF, 0xFF, 0xFF, 0xFF]);
+        d.extend(b"IDAT");
+        d.extend([0; 16]);
+        assert!(decode_png(&d).is_err());
+        let mut d = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        d.extend([0x7F, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(decode_png(&d).is_err());
     }
 }

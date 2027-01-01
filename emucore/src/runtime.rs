@@ -2,6 +2,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use crate::machine::{self, Emu, Mach};
+use crate::screens;
 use crate::vmspec;
 
 #[derive(Debug, Clone, Copy)]
@@ -10,6 +11,17 @@ pub struct Timer {
     pub due: u64,
     pub cb: u32,
     pub param: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct NetReq {
+    pub id: u32,
+    pub due: u64,
+    pub cb: u32,
+
+    pub code: u32,
+
+    pub wide: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -67,6 +79,8 @@ pub struct Rt {
 
     pub gblock: u32,
 
+    pub pool_side: Vec<(u32, u32)>,
+
     pub rand_state: u32,
 
     pub slots_impl: u32,
@@ -76,19 +90,18 @@ pub struct Rt {
 
     pub pending: Vec<(u32, Vec<u32>, &'static str)>,
 
-    pub screens: Vec<(u32, u32, u32)>,
-
-    pub sub_screen: u32,
-
-    pub next_sub_screen: u32,
+    pub screens: crate::screens::Screens,
 
     pub df_render_buffer: u32,
     pub df_vscroll_buffer: u32,
 
     pub dir_names: [u32; 4],
-    pub in_frame: bool,
 
-    pub next_screen: Option<(u32, u32, u32)>,
+    pub event_word: u32,
+
+    pub keys_asked: u32,
+
+    pub keys_digit: u32,
     pub keys_down: u32,
     pub keys_up: u32,
     pub keys_hold: u32,
@@ -104,10 +117,15 @@ pub struct Rt {
 
     pub input: Option<crate::api::input::Request>,
     pub input_new: bool,
+    pub input_win: crate::api::input::Window,
+
     pub tick: u64,
 
+    pub epoch: u64,
+
+    pub wall: bool,
+
     pub frame_ms: u64,
-    pub frames: u64,
 
     pub installed: HashMap<(u32, &'static str), u32>,
 
@@ -134,14 +152,17 @@ pub struct Rt {
     pub finds: HashMap<u32, Vec<String>>,
     pub next_find: u32,
 
-    pub emptystr: u32,
+    pub txts: HashMap<u32, u32>,
+
+    pub font_type: u32,
 
     pub fallback_pkg: u32,
 
     pub timers: Vec<Timer>,
     pub next_timer: u32,
 
-    pub nethandle: u32,
+    pub net: Vec<NetReq>,
+    pub net_id: u32,
 
     pub audio: crate::audio::Audio,
 
@@ -203,19 +224,19 @@ impl Rt {
             old_objs: HashMap::new(),
             old_calls: HashMap::new(),
             gblock: 0,
+            pool_side: Vec::new(),
             rand_state: 0x12345678,
             slots_impl: 0,
             slots_stub: 0,
             gfx: crate::gfx::Gfx::default(),
             pending: Vec::new(),
-            screens: Vec::new(),
-            sub_screen: 0,
-            next_sub_screen: 0,
+            screens: crate::screens::Screens::default(),
             df_render_buffer: 0,
             df_vscroll_buffer: 0,
             dir_names: [0; 4],
-            in_frame: false,
-            next_screen: None,
+            event_word: 0,
+            keys_asked: 0,
+            keys_digit: 0,
             keys_down: 0,
             keys_up: 0,
             keys_hold: 0,
@@ -227,9 +248,11 @@ impl Rt {
             exit_requested: false,
             input: None,
             input_new: false,
+            input_win: Default::default(),
             tick: 0,
+            epoch: 0,
+            wall: false,
             frame_ms: 40,
-            frames: 0,
             installed: HashMap::new(),
             methods: HashMap::new(),
             co_frames: Vec::new(),
@@ -241,14 +264,16 @@ impl Rt {
             module_name: String::new(),
             res_off: 0,
             dp_full_path: 0,
-            vfs: crate::vfs::Vfs::new(std::path::PathBuf::from("."), None),
+            vfs: crate::vfs::Vfs::detached(),
             finds: HashMap::new(),
             next_find: 1,
-            emptystr: 0,
+            txts: HashMap::new(),
+            font_type: 0,
             fallback_pkg: 0,
             timers: Vec::new(),
             next_timer: 1,
-            nethandle: 0,
+            net: Vec::new(),
+            net_id: 0,
             audio: crate::audio::Audio { volume: 5, ..Default::default() },
             font: FontMetrics { aw: 6, hw: 12, hh: 12 },
             font_data: None,
@@ -382,7 +407,7 @@ fn h_initer(uc: &mut Emu) {
     };
     let dst = uc.arg(0);
     let src = get_manager(uc, get_off);
-    let mut n = mgr_size(get_off);
+    let mut n = qvga_len(uc, get_off).unwrap_or_else(|| mgr_size(get_off));
     if dst != 0 {
 
         let rt = &mut uc.get_data_mut().rt;
@@ -408,6 +433,17 @@ fn h_initer(uc: &mut Emu) {
     uc.ret(0);
 }
 
+fn qvga_len(uc: &Emu, get_off: u32) -> Option<u32> {
+    if !uc.get_data().fixed_base {
+        return None;
+    }
+    match mgr_tag(get_off)? {
+        "VmAudioManagerTag" => Some(0x24),
+        crate::api::SENSOR_T => Some(0x1c),
+        _ => None,
+    }
+}
+
 fn h_zero(uc: &mut Emu) {
     uc.ret(0);
 }
@@ -422,6 +458,10 @@ fn h_vm_log(uc: &mut Emu) {
     let msg = String::from_utf8_lossy(&s[..n]).to_string();
     uc.get_data_mut().rt.logs.push(msg);
     uc.ret(n as u32);
+}
+
+pub fn implemented(s: &machine::Slot) -> bool {
+    s.handler.is_some_and(|h| !std::ptr::fn_addr_eq(h, h_unimpl as machine::ApiFn))
 }
 
 fn h_unimpl(uc: &mut Emu) {
@@ -504,6 +544,11 @@ fn build_manager(uc: &mut Emu, tag: Option<&'static str>) -> u32 {
 
     let mut off = 0u32;
     while off < size {
+
+        if tag == Some(crate::api::WPAY_T) && off != 0x1c {
+            off += 4;
+            continue;
+        }
         let fname = tag
             .and_then(|t| qvga_slot(uc, t, off).or_else(|| vmspec::field(t, off).map(|f| f.name)))
             .map(|n| n.to_string())
@@ -637,27 +682,30 @@ pub fn setup(uc: &mut Emu, m: &cbelib::CbeModule) {
     let tr = machine::new_trap(uc, "gm_TRACE", Some(h_vm_log));
     uc.w32(host + 0x0c, tr);
 
+    let d = uc.get_data_mut();
+    d.rt.event_word = d.data.alloc(4, "EventWord", true).expect("宿主结构区耗尽");
     uc.get_data_mut().rt.style = entry_style(m);
     let (w, h) = m.screen;
     uc.get_data_mut().rt.screen_w = w;
     uc.get_data_mut().rt.screen_h = h;
     crate::gfx::init_fb(uc, w, h);
     uc.get_data_mut().rt.gfx.fixed = m.screen_fixed;
+    let title = module_title(&m.name);
     uc.get_data_mut().rt.oldlib_clip = [0, 0, w as i32, h as i32];
     {
 
-        let home = std::env::var("NIECHE_HOME")
-            .or_else(|_| std::env::var("NICAI_HOME"))
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| user_home().join(".nieche-emu"));
-        let safe: String = m
-            .name
-            .chars()
-            .map(|c| if "/\\:*?\"<>|".contains(c) { '_' } else { c })
-            .collect();
+        use crate::api::storage::{home, safe};
+        let (home, dir, old) = (home(), safe(&title), safe(&m.name));
+        if old != dir {
 
-        let dir = if safe.trim().is_empty() { "unnamed" } else { safe.trim() };
-        let root = home.join("fs").join(dir);
+            for k in ["saves", "fs", "audio"] {
+                let (a, b) = (home.join(k).join(&old), home.join(k).join(&dir));
+                if a.is_dir() && !b.exists() {
+                    let _ = std::fs::rename(a, b);
+                }
+            }
+        }
+        let root = home.join("fs").join(&dir);
 
         let base = std::env::var("NIECHE_FSBASE")
             .map(std::path::PathBuf::from)
@@ -665,7 +713,7 @@ pub fn setup(uc: &mut Emu, m: &cbelib::CbeModule) {
         uc.get_data_mut().rt.vfs = crate::vfs::Vfs::new(root, Some(base));
         uc.get_data_mut().rt.vfs.self_path = std::fs::canonicalize(&m.path).ok();
 
-        uc.get_data_mut().rt.audio.outdir = Some(home.join("audio").join(dir));
+        uc.get_data_mut().rt.audio.outdir = Some(home.join("audio").join(&dir));
     }
     if let Some(f) = crate::font::Font::load() {
         let d = &mut uc.get_data_mut().rt;
@@ -677,7 +725,7 @@ pub fn setup(uc: &mut Emu, m: &cbelib::CbeModule) {
         d.res = m.res.clone();
         d.icons = m.icons.clone();
         d.packages = m.packages.clone();
-        d.module_name = m.name.clone();
+        d.module_name = title;
         d.res_off = m.res_off;
         let be = m.endian == cbelib::Endian::Be;
         let mut w: Vec<u32> = m
@@ -757,13 +805,11 @@ fn old_dispatch(uc: &mut Emu, sid: u32) {
         let frame = uc.arg(1);
         if frame != 0 {
             let (pp, n) = (uc.r32(frame), uc.r32(frame + 4));
-            uc.setreg(0, n);
-            crate::api::mem::gblock_malloc(uc);
-            let p = uc.reg(0);
-            if pp != 0 {
-                uc.w32(pp, p);
-            }
-            uc.write(frame + 8, &[u8::from(p != 0)]);
+            uc.setreg(0, pp);
+            uc.setreg(1, n);
+            crate::api::mem::df_malloc_in(uc);
+            let ok = uc.reg(0) as u8;
+            uc.write(frame + 8, &[ok]);
         }
         uc.ret(0);
         return;
@@ -772,14 +818,17 @@ fn old_dispatch(uc: &mut Emu, sid: u32) {
 
         let frame = uc.arg(1);
         let pp = if frame != 0 { uc.r32(frame) } else { 0 };
-        if pp != 0 {
-            uc.w32(pp, 0);
-        }
+        uc.setreg(0, pp);
+        crate::api::mem::df_free(uc);
         uc.ret(0);
         return;
     }
     if OLD_NET.contains(&sid) {
         old_net(uc, sid);
+        return;
+    }
+    if crate::api::input::OLD_WINDOW.contains(&sid) {
+        crate::api::input::old_window(uc, sid);
         return;
     }
     if sid == OLD_WCSLEN {
@@ -910,11 +959,13 @@ fn old_dispatch(uc: &mut Emu, sid: u32) {
         return;
     }
 
-    let obj = old_obj(uc, sid as i64);
-    let frame = uc.arg(1);
-    if frame != 0 {
-        uc.w32(frame + 8, obj);
+    if sid >= 0x10000 {
+        uc.ret(0);
+        return;
     }
+
+    *uc.get_data_mut().rt.unimpl.entry(("syscall".into(), sid)).or_insert(0) += 1;
+    let obj = old_obj(uc, sid as i64);
     uc.ret(obj);
 }
 
@@ -942,7 +993,20 @@ const OLD_FORWARD: &[(u32, &str, &str, &str)] = &[
     (1058, "VmIoManagerTag", "Vm_get_sdcardStatus", ""),
     (1061, "VmIoManagerTag", "Vm_file_direxist", "II"),
     (1062, "VmIoManagerTag", "Vm_file_mkdir", "II"),
-    (1049, "VmUcs2StrManagerTag", "VmutStrcpyUcs2", "II"),
+
+    (1049, "VmUcs2StrManagerTag", "VmutStrcatUcs2", "II"),
+    (1101, "VmUcs2StrManagerTag", "VmutStrncpyUcs2", "III"),
+    (1102, "VmUcs2StrManagerTag", "VmutStrcpyUcs2", "II"),
+    (1121, "VmUcs2StrManagerTag", "VmutStrcmpUcs2", "II"),
+
+    (1053, "VmIoManagerTag", "Vm_GetFilenameFromPath", "IBHI"),
+    (1054, "VmIoManagerTag", "Vm_file_getPicDir", ""),
+    (1056, "VmIoManagerTag", "Vm_get_freespace", ""),
+    (1065, "VmIoManagerTag", "Vm_file_delete", "II"),
+    (1111, "VmIoManagerTag", "Vm_file_getBookDir", ""),
+    (1112, "VmIoManagerTag", "Vm_find_first", "IIII"),
+    (1113, "VmIoManagerTag", "Vm_find_next", "IIII"),
+    (1114, "VmIoManagerTag", "Vm_find_close", "I"),
 
     (107, "VmGameLcdManagerTag", "initListener@v3", "IIH"),
     (110, "VmGameLcdManagerTag", "initTalker", "II"),
@@ -964,6 +1028,10 @@ const OLD_FORWARD: &[(u32, &str, &str, &str)] = &[
     (46, G, "GetFontWidth", ""),
     (47, G, "GetFontHeight", ""),
     (66, "VmLcdManagerTag", "VMGetCurrMainScreenImage", ""),
+
+    (67, G, "OldLib_0a4", ""),
+    (68, G, "OldLib_0a8", ""),
+    (69, G, "OldLib_0ac", ""),
     (77, G, "OldLib_0b0", ""),
     (80, G, "OldLib_0b4", "I"),
     (97, G, "Abs", "H"),
@@ -1065,7 +1133,9 @@ fn old_draw_image(uc: &mut Emu, sid: u32) {
     with_stack_args(uc, &args[4..], G, name);
 }
 
-const OLD_NOOP: &[u32] = &[2, 81, 82, 87, 90, 91, 92, 145, 146, 191, 1018, 1019, 2005];
+const OLD_NOOP: &[u32] = &[
+    2, 48, 81, 82, 87, 90, 91, 92, 109, 115, 145, 146, 191, 1018, 1019, 1036, 1043, 1072, 1075, 1080, 1126, 2005,
+];
 
 const OLD_DIRECT: &[(u32, &str, &str)] = &[
     (108, "VmGameLcdManagerTag", "releaseListener"),
@@ -1074,6 +1144,7 @@ const OLD_DIRECT: &[(u32, &str, &str)] = &[
     (10, G, "IMG_GetWidth"),
     (11, G, "IMG_GetHeight"),
     (26, G, "IMG_Destory"),
+    (30, G, "DrawFullScreen"),
     (62, G, "OldLib_098"),
     (64, G, "OldLib_098"),
     (126, G, "SCREEN_ChangeScreen"),
@@ -1138,7 +1209,7 @@ fn with_stack_args(uc: &mut Emu, extra: &[u32], tag: &str, name: &str) {
     }
 }
 
-const OLD_NET: &[u32] = &[1004, 1005, 1006, 1030, 1031, 1057];
+const OLD_NET: &[u32] = &[1004, 1005, 1006, 1057];
 
 fn old_net(uc: &mut Emu, sid: u32) {
     let frame = uc.arg(1);
@@ -1148,10 +1219,14 @@ fn old_net(uc: &mut Emu, sid: u32) {
             uc.setreg(0, url);
             uc.setreg(1, cb);
             uc.setreg(2, 0);
-            crate::api::misc3::get_http(uc);
+            crate::api::net::get_http(uc);
             uc.ret(1);
         }
-        1030 | 1006 | 1031 => uc.ret(1),
+
+        1006 | 1057 => {
+            uc.get_data_mut().rt.net.clear();
+            uc.ret(u32::from(sid == 1006));
+        }
         _ => uc.ret(0),
     }
 }
@@ -1350,14 +1425,6 @@ pub fn boot(uc: &mut Emu) -> u32 {
 
 pub const NO_EVENT: u32 = 0xFF;
 
-pub const S_INIT: u32 = 0;
-pub const S_DESTROY: u32 = 1;
-pub const S_LOGIC: u32 = 2;
-pub const S_RENDER: u32 = 3;
-pub const S_PAUSE: u32 = 4;
-pub const S_RESUME: u32 = 5;
-pub const S_LOADRES: u32 = 6;
-
 pub fn defer(uc: &mut Emu, fnptr: u32, args: Vec<u32>, tag: &'static str) {
     if fnptr != 0 {
         uc.get_data_mut().rt.pending.push((fnptr, args, tag));
@@ -1383,77 +1450,32 @@ pub fn pump(uc: &mut Emu, limit: usize) -> usize {
     n
 }
 
-pub fn call_screen(uc: &mut Emu, scr: u32, slot: u32, args: &[u32]) -> Option<u32> {
-    let f = uc.r32(scr + 4 * slot);
-    if f == 0 {
-        return None;
-    }
-    if std::env::var("REGDBG").is_ok() {
-        let r: Vec<String> = (0..13).map(|i| format!("{:#x}", uc.reg(i))).collect();
-        eprintln!("REG slot={slot} fn={f:#x} args={args:?} r0-12={}", r.join(","));
-    }
-    Some(machine::call(uc, f, args))
-}
-
-pub fn live_screens(uc: &Emu) -> Vec<(u32, u32, u32)> {
-    uc.get_data()
-        .rt
-        .screens
-        .iter()
-        .copied()
-        .filter(|&(scr, _, _)| scr != 0 && (0..7).any(|k| uc.r32(scr + 4 * k) != 0))
-        .collect()
-}
-
-pub fn push_screen(uc: &mut Emu, scr: u32, param: u32, flag: u32) {
-    uc.get_data_mut().rt.screens.push((scr, param, flag));
-
-    let init = uc.r32(scr + 4 * S_INIT);
-    let load = uc.r32(scr + 4 * S_LOADRES);
-    defer(uc, init, vec![param], "screenInit");
-    defer(uc, load, vec![param], "screenLoadResource");
-}
-
-pub fn change_sub_screen(uc: &mut Emu, scr: u32) {
-    let old = uc.get_data().rt.sub_screen;
-    if old != 0 {
-        let destroy = uc.r32(old + 4 * S_DESTROY);
-        defer(uc, destroy, vec![], "screenDestroy");
-    }
-    let rt = &mut uc.get_data_mut().rt;
-    rt.sub_screen = scr;
-    rt.screens.clear();
-    rt.screens.push((scr, 0, 1));
-    let init = uc.r32(scr + 4 * S_INIT);
-    defer(uc, init, vec![0], "screenInit");
-}
-
-fn try_change_screen(uc: &mut Emu) {
-    let Some((scr, param, flag)) = uc.get_data_mut().rt.next_screen.take() else {
-        return;
-    };
-    if let Some((old, op, _)) = uc.get_data_mut().rt.screens.pop() {
-        let destroy = uc.r32(old + 4 * S_DESTROY);
-        if destroy != 0 {
-            machine::call(uc, destroy, &[op]);
+pub fn drive(uc: &mut Emu, mut co: Co) -> u32 {
+    loop {
+        match co {
+            Co::Done(v) => return v,
+            Co::Call(f, args, k) => {
+                let r = machine::call(uc, f, &args);
+                co = k(uc, r);
+            }
         }
     }
-    uc.get_data_mut().rt.screens.push((scr, param, flag));
-    let init = uc.r32(scr + 4 * S_INIT);
-    if init != 0 {
-        machine::call(uc, init, &[param]);
-    }
-    pump(uc, 64);
 }
 
 pub fn app_start(uc: &mut Emu) -> u32 {
     let cb0 = uc.get_data().rt.mod_cb0;
     let r = if cb0 != 0 { machine::call(uc, cb0, &[]) } else { 0 };
     pump(uc, 64);
+    screens::enter(uc);
+    screens::enter_sub(uc);
+    pump(uc, 64);
     r
 }
 
 pub fn app_stop(uc: &mut Emu) -> u32 {
+    uc.get_data_mut().closing = true;
+    screens::quit(uc);
+    pump(uc, 64);
     let cb = uc.get_data().rt.mod_cb1;
     if cb == 0 {
         return 0;
@@ -1463,59 +1485,55 @@ pub fn app_stop(uc: &mut Emu) -> u32 {
     r
 }
 
-pub fn frame(uc: &mut Emu, event: u32, data: u32) {
-    let next = std::mem::take(&mut uc.get_data_mut().rt.next_sub_screen);
-    if next != 0 {
-        change_sub_screen(uc, next);
+pub fn frame(uc: &mut Emu, events: &[(u32, u32)]) {
+
+    {
+        let rt = &mut uc.get_data_mut().rt;
+        rt.tick += rt.frame_ms;
+        rt.audio.tick(rt.tick);
+    }
+    fire_timers(uc);
+    fire_net(uc);
+    pump(uc, 64);
+    for &(ev, v) in events {
+        if uc.get_data().rt.exit_requested {
+            return;
+        }
+        let word = uc.get_data().rt.event_word;
+        uc.w32(word, v);
+        screens::event(uc, ev, word);
         pump(uc, 64);
     }
-    uc.get_data_mut().rt.in_frame = true;
-    frame_inner(uc, event, data);
-    uc.get_data_mut().rt.in_frame = false;
-}
-
-fn frame_inner(uc: &mut Emu, event: u32, data: u32) {
-    if uc.get_data().rt.style == Style::Old && live_screens(uc).is_empty() {
+    if uc.get_data().rt.exit_requested {
+        return;
+    }
+    screens::enter(uc);
+    screens::enter_sub(uc);
+    pump(uc, 64);
+    let (stack, old) = {
+        let rt = &uc.get_data().rt;
+        (!rt.screens.stack.is_empty(), rt.style == Style::Old)
+    };
+    if stack {
+        screens::render(uc);
+    } else if screens::sub_alive(uc) {
+        let (ev, v) = events.last().copied().unwrap_or((NO_EVENT, 0));
+        let word = uc.get_data().rt.event_word;
+        uc.w32(word, v);
+        screens::frame_sub(uc, ev, if ev == NO_EVENT { 0 } else { word });
+    } else if old {
 
         let cb0 = uc.get_data().rt.mod_cb0;
         if cb0 != 0 {
             machine::call(uc, cb0, &[]);
         }
         pump(uc, 64);
-        uc.get_data_mut().rt.frames += 1;
         return;
     }
-    {
-        let d = uc.get_data_mut();
-        d.rt.tick += d.rt.frame_ms;
-    }
-    {
-        let now = uc.get_data().rt.tick;
-        uc.get_data_mut().rt.audio.tick(now);
-    }
-    fire_timers(uc);
     pump(uc, 64);
-    try_change_screen(uc);
-
-    let live = uc.get_data().rt.screens.clone();
-    for &(scr, param, _) in live.iter().rev() {
-        if let Some(r) = call_screen(uc, scr, S_LOGIC, &[param, event, data]) {
-            if r != 0 {
-                break;
-            }
-        }
-    }
-
-    let mut i = 0usize;
-    loop {
-        let Some(&(scr, param, _)) = uc.get_data().rt.screens.get(i) else {
-            break;
-        };
-        call_screen(uc, scr, S_RENDER, &[param]);
-        i += 1;
-    }
-    uc.get_data_mut().rt.frames += 1;
-    uc.get_data_mut().rt.gfx.frames += 1;
+    let rt = &mut uc.get_data_mut().rt;
+    rt.gfx.frames += 1;
+    crate::api::screen::learn_keys(rt);
 }
 
 pub fn start_timer(uc: &mut Emu, ms: u64, cb: u32, param: u32) -> u32 {
@@ -1523,23 +1541,52 @@ pub fn start_timer(uc: &mut Emu, ms: u64, cb: u32, param: u32) -> u32 {
         return 0;
     }
     let d = &mut uc.get_data_mut().rt;
-    let id = d.next_timer;
-    d.next_timer += 1;
+    let mut id = d.next_timer;
+    while d.timers.len() < 0xFFFE && d.timers.iter().any(|t| t.id == id) {
+        id = id % 0xFFFE + 1;
+    }
+    d.next_timer = id % 0xFFFE + 1;
     let due = d.tick + ms;
     d.timers.push(Timer { id, due, cb, param });
     id
 }
 
+pub fn stop_timer(uc: &mut Emu, id: u32) {
+    uc.get_data_mut().rt.timers.retain(|t| t.id != id);
+}
+
 fn fire_timers(uc: &mut Emu) {
-    let now = uc.get_data().rt.tick;
-    let due: Vec<Timer> = {
-        let d = &mut uc.get_data_mut().rt;
-        let (fire, keep): (Vec<_>, Vec<_>) = d.timers.iter().partition(|t| t.due <= now);
-        d.timers = keep;
-        fire
-    };
-    for t in due {
-        defer(uc, t.cb, vec![t.param], "timer");
+    let rt = &uc.get_data().rt;
+    let now = rt.tick;
+    let mut due: Vec<(u64, u32)> = rt.timers.iter().filter(|t| t.due <= now).map(|t| (t.due, t.id)).collect();
+    due.sort_by_key(|t| t.0);
+    for (_, id) in due {
+        let rt = &mut uc.get_data_mut().rt;
+        if rt.exit_requested {
+            return;
+        }
+        if let Some(i) = rt.timers.iter().position(|t| t.id == id && t.due <= now) {
+            let t = rt.timers.remove(i);
+            machine::call(uc, t.cb, &[t.param]);
+        }
+    }
+}
+
+fn fire_net(uc: &mut Emu) {
+    let rt = &uc.get_data().rt;
+    let now = rt.tick;
+    let due: Vec<u32> = rt.net.iter().filter(|r| r.due <= now).map(|r| r.id).collect();
+    for id in due {
+        let rt = &uc.get_data().rt;
+        if rt.exit_requested {
+            return;
+        }
+        let Some(&r) = rt.net.iter().find(|r| r.id == id) else { continue };
+        if r.cb != 0 {
+            let args = [0, 0, 0, r.code, r.id];
+            machine::call(uc, r.cb, if r.wide { &args } else { &args[..4] });
+        }
+        uc.get_data_mut().rt.net.retain(|r| r.id != id);
     }
 }
 
@@ -1557,8 +1604,8 @@ pub fn release_all(uc: &mut Emu) {
     d.keys_hold = 0;
 }
 
-pub fn install(uc: &mut Emu, addr: u32, name: &'static str, f: machine::ApiFn) {
-    let key = (addr, name);
+pub fn install(uc: &mut Emu, addr: u32, layout: u32, name: &'static str, f: machine::ApiFn) {
+    let key = (layout, name);
     let t = match uc.get_data().rt.installed.get(&key) {
         Some(&t) => t,
         None => {
@@ -1584,6 +1631,16 @@ pub type CoK = Box<dyn FnOnce(&mut Emu, u32) -> Co>;
 pub enum Co {
     Call(u32, Vec<u32>, CoK),
     Done(u32),
+}
+
+impl Co {
+
+    pub fn then(self, uc: &mut Emu, k: impl FnOnce(&mut Emu, u32) -> Co + 'static) -> Co {
+        match self {
+            Co::Done(v) => k(uc, v),
+            Co::Call(f, a, next) => Co::Call(f, a, Box::new(move |uc, r| next(uc, r).then(uc, k))),
+        }
+    }
 }
 
 pub fn cocall(uc: &mut Emu, co: Co) {
@@ -1644,10 +1701,115 @@ fn co_return(uc: &mut Emu) {
     co_step(uc, co, lr, sp, false);
 }
 
+pub fn module_title(raw: &str) -> String {
+    let b: Option<Vec<u8>> = raw.chars().map(|c| u8::try_from(c as u32).ok()).collect();
+    b.filter(|b| !b.is_ascii())
+        .and_then(|b| encoding_rs::GB18030.decode_without_bom_handling_and_without_replacement(&b).map(|s| s.into_owned()))
+        .unwrap_or_else(|| raw.to_string())
+}
+
 pub fn user_home() -> std::path::PathBuf {
     std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::new_trap;
+    use crate::machine::tests::{blank_machine, heard, note, words};
+
+    #[test]
+    fn timer_ids_stay_within_16_bits() {
+        let mut uc = blank_machine();
+        let cb = new_trap(&mut uc, "定时", None);
+        let keep = start_timer(&mut uc, 1 << 40, cb, 0);
+        for _ in 0..0x1_0010 {
+            let id = start_timer(&mut uc, 10, cb, 0);
+            assert!((1..0xFFFF).contains(&id) && id != keep);
+            stop_timer(&mut uc, id);
+        }
+        assert_eq!(uc.get_data().rt.timers.len(), 1);
+    }
+
+    #[test]
+    fn a_stopped_timer_never_fires() {
+        fn ring(uc: &mut Emu) {
+            let p = uc.arg(0);
+            note(uc, format!("{p}"));
+            stop_timer(uc, p + 1);
+        }
+        let mut uc = blank_machine();
+        let cb = new_trap(&mut uc, "定时", Some(ring));
+        for (i, ms) in [(1, 30), (2, 30), (3, 10)] {
+            assert_eq!(start_timer(&mut uc, ms, cb, i), i);
+        }
+        frame(&mut uc, &[]);
+        assert_eq!(heard(&mut uc), ["3", "1"], "先到点的先响");
+    }
+
+    #[test]
+    fn numbers_lead_somewhere() {
+        let mut seen = std::collections::HashSet::new();
+        let fwd = OLD_FORWARD.iter().map(|e| (e.0, e.1, e.2));
+        let ret = OLD_FRAME_RET.iter().map(|e| (e.0, e.1, e.2));
+        for (sid, tag, name) in fwd.chain(ret).chain(OLD_DIRECT.iter().copied()) {
+            assert!(crate::api::lookup(tag, name).is_some(), "{sid} {name}");
+            assert!(seen.insert(sid), "{sid} 登记了两次");
+        }
+        for sid in OLD_NOOP.iter().chain(OLD_NET).chain(crate::api::input::OLD_WINDOW) {
+            assert!(seen.insert(*sid), "{sid} 登记了两次");
+        }
+    }
+
+    fn numbered(uc: &mut Emu, sid: u32, frame: u32) -> u32 {
+        uc.setreg(1, frame);
+        old_dispatch(uc, sid);
+        uc.reg(0)
+    }
+
+    #[test]
+    fn wide_copy_and_append() {
+        use crate::api::fileio::{wstr, wwrite};
+        let mut uc = blank_machine();
+        let (d, s) = (words(&mut uc, &[0; 8]), words(&mut uc, &[0; 8]));
+        wwrite(&mut uc, s, "ab");
+        let f = words(&mut uc, &[d, s]);
+        for (sid, want) in [(1102, "ab"), (1049, "abab"), (1102, "ab")] {
+            numbered(&mut uc, sid, f);
+            assert_eq!(wstr(&uc, d, 16), want);
+        }
+    }
+
+    #[test]
+    fn unknown_numbers_leave_memory_alone() {
+        let mut uc = blank_machine();
+        let f = words(&mut uc, &[1, 2, 3, 4]);
+        let o = numbered(&mut uc, 9999, f);
+        assert!(o != 0 && o == numbered(&mut uc, 9999, f), "同一个编号给同一张表");
+        assert_eq!(numbered(&mut uc, 0x0100_1234, f), 0, "这是打日志");
+        assert_eq!((0..4).map(|i| uc.r32(f + 4 * i)).collect::<Vec<_>>(), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn calls_pass_more_than_four_arguments() {
+        let mut uc = blank_machine();
+        let f = new_trap(&mut uc, "七个", Some(|uc| {
+            let v: Vec<u32> = (0..7).map(|i| uc.arg(i)).collect();
+            uc.ret(u32::from(v == [1, 2, 3, 4, 5, 6, 7]));
+        }));
+        assert_eq!(machine::call(&mut uc, f, &[1, 2, 3, 4, 5, 6, 7]), 1);
+    }
+
+    #[test]
+    fn module_names_are_gbk() {
+        assert_eq!(module_title("PVsZ"), "PVsZ");
+        assert_eq!(module_title("\u{b4}\u{f3}\u{b8}\u{bb}\u{ce}\u{cc}"), "大富翁");
+
+        assert_eq!(module_title("\u{ff}\u{ff}"), "\u{ff}\u{ff}");
+        assert_eq!(module_title("大富翁"), "大富翁");
+    }
 }

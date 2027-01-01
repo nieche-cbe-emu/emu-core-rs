@@ -132,7 +132,7 @@ pub fn parse_res(buf: &[u8], base: usize, size: usize, variant: bool) -> Result<
         return Ok(None);
     }
     let data_off = isz_at + 4 + index_size;
-    if data_off + data_size != size {
+    if index_size > size || data_size > size || data_off + data_size != size {
         return Err(err!(
             "res archive size mismatch: {data_off:#x}+{data_size:#x} != {size:#x}"
         ));
@@ -166,8 +166,9 @@ pub fn parse_res(buf: &[u8], base: usize, size: usize, variant: bool) -> Result<
     let mut entries = Vec::with_capacity(count);
     for (i, (nm, &off)) in names.iter().zip(offs.iter()).enumerate() {
         let end = if i + 1 < count { offs[i + 1] } else { data_size };
-        let abs = base + data_off + off;
-        let len = end.saturating_sub(off);
+
+        let abs = base + data_off + off.min(data_size);
+        let len = end.min(data_size).saturating_sub(off);
         let data = buf.get(abs..abs + len).unwrap_or(&[]).to_vec();
         entries.push(ResEntry {
             name: nm.clone(),
@@ -254,7 +255,7 @@ pub fn parse_multi(buf: &[u8], base: usize, size: usize) -> Option<Vec<(String, 
     let mut bounds: Vec<usize> = ents.iter().map(|&(_, off)| off).collect();
     bounds.push(size);
     for (i, (nm, off)) in ents.iter().enumerate() {
-        if let Ok(Some(a)) = parse_res(buf, base + off, bounds[i + 1] - off, true) {
+        if let Ok(Some(a)) = parse_res(buf, base + off, bounds[i + 1].saturating_sub(*off), true) {
             packs.push((nm.clone(), a));
         }
     }
@@ -401,7 +402,7 @@ pub fn load_bytes(path: &str, d: Vec<u8>) -> Result<CbeModule> {
     o = skip_fe(&d, o);
     let nl = vals[4] as usize;
     let name = d
-        .get(o..o + nl)
+        .get(o..o.saturating_add(nl))
         .ok_or_else(|| err!("模块名越界"))?
         .iter()
         .map(|&c| c as char)
@@ -420,9 +421,9 @@ pub fn load_bytes(path: &str, d: Vec<u8>) -> Result<CbeModule> {
     let (ro_sz, rw_sz, ico_sz) = (ro_sz as usize, rw_sz as usize, ico_sz as usize);
 
     let ro_off = skip_fe(&d, o);
-    let rw_off = skip_fe(&d, ro_off + ro_sz);
-    let ico_off = skip_fe(&d, rw_off + rw_sz);
-    let e = skip_fe(&d, ico_off + ico_sz);
+    let rw_off = skip_fe(&d, ro_off.saturating_add(ro_sz));
+    let ico_off = skip_fe(&d, rw_off.saturating_add(rw_sz));
+    let e = skip_fe(&d, ico_off.saturating_add(ico_sz));
     let res_size = u32be(&d, e)? as usize;
     let res_off = skip_fe(&d, e + 4);
 
@@ -440,11 +441,11 @@ pub fn load_bytes(path: &str, d: Vec<u8>) -> Result<CbeModule> {
     }
 
     let ro = d
-        .get(ro_off..ro_off + ro_sz)
+        .get(ro_off..ro_off.saturating_add(ro_sz))
         .ok_or_else(|| err!("RO 段越界"))?
         .to_vec();
     let rw = d
-        .get(rw_off..rw_off + rw_sz)
+        .get(rw_off..rw_off.saturating_add(rw_sz))
         .ok_or_else(|| err!("RW 段越界"))?
         .to_vec();
     let icons = parse_res(&d, ico_off, ico_sz, false).unwrap_or(None);

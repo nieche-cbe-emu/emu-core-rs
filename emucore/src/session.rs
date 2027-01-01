@@ -1,9 +1,8 @@
 
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::machine::{Emu, Mach};
-use crate::{gfx, runtime};
+use crate::machine::Emu;
+use crate::{clock, gfx, runtime};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Touch {
@@ -89,6 +88,8 @@ const SOFT_POS_RIGHT: (f64, f64) = (0.93, 0.96);
 const SOFT_BIT_LEFT: u32 = 1 << 12;
 const SOFT_BIT_RIGHT: u32 = 1 << 13;
 
+const LOG_KEEP: usize = 1000;
+
 const SOFT_WAIT: i32 = 8;
 
 const SOFT_MIN_CHANGE: f64 = 0.10;
@@ -114,8 +115,6 @@ pub struct Session {
 
     pen_events: Vec<(u32, u32)>,
     soft: Option<SoftPending>,
-
-    kev: u32,
     pub frame_no: u64,
 
     nlog: usize,
@@ -127,10 +126,9 @@ pub struct Session {
 }
 
 fn now_secs() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
+
+    static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    BASE.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
 }
 
 impl Session {
@@ -139,12 +137,11 @@ impl Session {
         let m = cbelib::load(path).map_err(|e| format!("{e}"))?;
         let mut uc = crate::machine::build(&m)?;
         runtime::setup(&mut uc, &m);
-        let kev = uc
-            .get_data_mut()
-            .data
-            .alloc(4, "KeyEvent", true)
-            .unwrap_or(0);
-        Ok(Session {
+        Ok(Session::over(uc))
+    }
+
+    fn over(uc: Emu<'static>) -> Session {
+        Session {
             uc,
             keys: 0,
             latched: 0,
@@ -154,14 +151,29 @@ impl Session {
             touch_queue: Vec::new(),
             pen_events: Vec::new(),
             soft: None,
-            kev,
             frame_no: 0,
             nlog: 0,
             events: Vec::new(),
             alive: true,
             booted: false,
             cheat: crate::cheat::Cheat::default(),
-        })
+        }
+    }
+
+    pub fn use_wall_clock(&mut self) {
+        let n = clock::now();
+
+        let up = 60_000 + n.as_millis() as u64 % 3_600_000;
+        self.set_clock(n.as_secs(), up, n.as_nanos() as u32 ^ n.as_secs() as u32);
+        self.uc.get_data_mut().rt.wall = true;
+    }
+
+    pub fn set_clock(&mut self, secs: u64, up_ms: u64, seed: u32) {
+        let rt = &mut self.uc.get_data_mut().rt;
+        rt.wall = false;
+        rt.epoch = secs.saturating_sub(up_ms / 1000);
+        rt.tick = up_ms;
+        rt.rand_state = seed;
     }
 
     pub fn boot(&mut self) -> bool {
@@ -175,11 +187,9 @@ impl Session {
     }
 
     pub fn stop(&mut self) {
-        if !self.alive {
-            return;
-        }
         self.alive = false;
-        if self.booted {
+
+        if std::mem::replace(&mut self.booted, false) {
             runtime::app_stop(&mut self.uc);
         }
     }
@@ -205,7 +215,8 @@ impl Session {
                 .is_some_and(|e| e.2 == Touch::Move)
         {
             *self.touch_queue.last_mut().unwrap() = (x, y, state);
-        } else if self.touch_queue.len() < 64 {
+        } else if self.touch_queue.len() < 64 || (state == Touch::Up && self.touch_queue.last().is_some_and(|e| e.2 != Touch::Up)) {
+
             self.touch_queue.push((x, y, state));
         }
     }
@@ -301,7 +312,7 @@ impl Session {
                 Touch::Up => 4,
                 Touch::Move => 5,
             };
-            if self.pen_events.len() < 64 {
+            if self.pen_events.len() < 64 || (ev == 4 && self.pen_events.last().is_some_and(|e| e.0 != 4)) {
                 self.pen_events.push((ev, ((y as u32) << 16) | (x as u32 & 0xFFFF)));
             }
             self.touch = Some((x, y, st));
@@ -322,28 +333,17 @@ impl Session {
         }
     }
 
-    fn key_event(&mut self) -> (u32, u32) {
-        let (d, u) = {
-            let rt = &self.uc.get_data().rt;
-            (rt.keys_down, rt.keys_up)
-        };
-        if d != 0 {
-            let k = self.kev;
-            self.uc.w32(k, d);
-            return (0, k);
-        }
-        if u != 0 {
-            let k = self.kev;
-            self.uc.w32(k, u);
-            return (1, k);
+    fn input_events(&mut self) -> Vec<(u32, u32)> {
+        use crate::api::screen::plain;
+        let rt = &self.uc.get_data().rt;
+        let mut ev = Vec::new();
+        for (kind, bits) in [(1, plain(rt.keys_up)), (0, plain(rt.keys_down))] {
+            ev.extend((0..32).map(|b| 1 << b).filter(|b| bits & b != 0).map(|b| (kind, b)));
         }
         if !self.pen_events.is_empty() {
-            let (ev, v) = self.pen_events.remove(0);
-            let k = self.kev;
-            self.uc.w32(k, v);
-            return (ev, k);
+            ev.push(self.pen_events.remove(0));
         }
-        (runtime::NO_EVENT, 0)
+        ev
     }
 
     pub fn step(&mut self) -> Vec<u8> {
@@ -359,11 +359,11 @@ impl Session {
             return gfx::raw565(&self.uc);
         }
         self.apply_input(now);
-        let (event, data) = self.key_event();
+        let events = self.input_events();
         self.cheat.apply_locks(&mut self.uc);
 
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            runtime::frame(&mut self.uc, event, data);
+            runtime::frame(&mut self.uc, &events);
         }));
         if r.is_err() {
             self.events.push(Event::Log("[宿主错误] 帧执行 panic".to_string()));
@@ -402,6 +402,12 @@ impl Session {
             for l in new {
                 self.events.push(Event::Log(l));
             }
+        }
+
+        if self.nlog > LOG_KEEP * 2 {
+            let cut = self.nlog - LOG_KEEP;
+            self.uc.get_data_mut().rt.logs.drain(..cut);
+            self.nlog -= cut;
         }
     }
 
@@ -463,10 +469,77 @@ impl Session {
     }
 
     pub fn screens(&self) -> u32 {
-        self.uc.get_data().rt.screens.len() as u32
+        self.uc.get_data().rt.screens.count() as u32
     }
 
     pub fn nonblank(&self) -> u32 {
         gfx::nonblank(&self.uc)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::tests::{blank_machine, words};
+    use crate::machine::{call, new_trap, Mach};
+
+    fn blank() -> Session {
+        let mut s = Session::over(blank_machine());
+        s.booted = true;
+        s
+    }
+
+    fn events(s: &mut Session, mask: u32, now: f64) -> Vec<(u32, u32)> {
+        s.set_keys(mask);
+        s.apply_input(now);
+        s.input_events()
+    }
+
+    #[test]
+    fn one_event_per_key_edge() {
+        let mut s = blank();
+        let (up, two, soft) = (1 << 17, 1 << 2, 1 << 12);
+        assert_eq!(events(&mut s, up | two, 0.0), [(0, up)]);
+        assert_eq!(events(&mut s, up | two, 0.2), []);
+        assert_eq!(events(&mut s, up | two, 0.5), [(0, up)]);
+
+        assert_eq!(events(&mut s, soft, 0.6), [(1, up), (0, soft)]);
+        assert_eq!(events(&mut s, 0, 0.7), [(1, soft)]);
+
+        s.set_keys(soft);
+        assert_eq!(events(&mut s, 0, 0.8), [(0, soft)]);
+        assert_eq!(events(&mut s, 0, 0.9), [(1, soft)]);
+    }
+
+    #[test]
+    fn taps_arrive_one_per_frame() {
+        let mut s = blank();
+        s.set_touch(3, 5, Touch::Down);
+        s.set_touch(3, 5, Touch::Up);
+        assert_eq!(events(&mut s, 0, 0.0), [(3, 5 << 16 | 3)]);
+        assert_eq!(events(&mut s, 0, 0.1), [(4, 5 << 16 | 3)]);
+        assert_eq!(events(&mut s, 0, 0.2), []);
+    }
+
+    #[test]
+    fn wall_clock_reaches_the_module() {
+        let read = |s: &mut Session| {
+            let out = words(&mut s.uc, &[0; 6]);
+            let (secs, date) = (
+                new_trap(&mut s.uc, "秒", Some(crate::api::sysmisc::total_seconds)),
+                new_trap(&mut s.uc, "日期", Some(crate::api::misc2::current_time)),
+            );
+            let t = call(&mut s.uc, secs, &[]);
+            call(&mut s.uc, date, &[out]);
+            (t, s.uc.r32(out), s.uc.get_data().rt.rand_state)
+        };
+        let (mut a, mut b, mut c) = (blank(), blank(), blank());
+        assert_eq!(read(&mut a), read(&mut b));
+        assert_eq!(read(&mut a).1, 2013);
+        c.use_wall_clock();
+        let (t, year, seed) = read(&mut c);
+        assert!((t as u64).abs_diff(clock::now().as_secs()) <= 2);
+        assert!(year >= 2024);
+        assert_ne!(seed, read(&mut a).2);
     }
 }

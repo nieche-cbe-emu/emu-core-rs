@@ -29,7 +29,7 @@ pub static SYS: &[(u32, &str, Option<&str>)] = &[
     (0x0074, "VMGetNetAppManager", Some("VmNetAppManagerTag")),
     (0x007c, "VMGetAudioManager", Some("VmAudioManagerTag")),
     (0x0084, "VMGetGameManagerOld", Some("GameManagerOldTag")),
-    (0x0090, "vMGetGSensorManager", None),
+    (0x0090, "vMGetGSensorManager", Some("VmGSensorManagerrTag")),
     (0x0098, "vMGetVmStdManager", Some("VmStdManagerTag")),
     (0x00a0, "vMGetDlLoadManager", Some("VmDlLoadManagerTag")),
     (0x00a4, "vMGetDlRsManager", Some("VmDlResourceManagerTag")),

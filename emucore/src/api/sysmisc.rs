@@ -4,7 +4,8 @@ use crate::machine::{Emu, Mach};
 use crate::runtime;
 
 pub fn total_seconds(uc: &mut Emu) {
-    let t = uc.get_data().rt.tick / 1000;
+    let rt = &uc.get_data().rt;
+    let t = rt.epoch + rt.tick / 1000;
     uc.ret(t as u32);
 }
 
@@ -38,6 +39,16 @@ pub fn billing_pay_cbb(uc: &mut Emu) {
     let cb = uc.arg(3);
     runtime::defer(uc, cb, vec![1], "payResult");
     uc.ret(0);
+}
+
+pub fn billing_pay_tip(uc: &mut Emu) {
+    let cb = uc.arg(4);
+    runtime::defer(uc, cb, vec![1], "payResult");
+    uc.ret(0);
+}
+
+pub fn app_version(uc: &mut Emu) {
+    uc.ret(0xFFFF);
 }
 
 pub fn billing_pay_pwd(uc: &mut Emu) {
@@ -146,16 +157,6 @@ pub fn screen_h(uc: &mut Emu) {
     uc.ret(v);
 }
 
-pub fn screen_change(uc: &mut Emu) {
-    let scr = uc.arg(0);
-    if uc.get_data().rt.in_frame {
-        uc.get_data_mut().rt.next_sub_screen = scr;
-    } else {
-        runtime::change_sub_screen(uc, scr);
-    }
-    uc.ret(0);
-}
-
 pub fn df_set_pkg(uc: &mut Emu) {
     let p = uc.arg(0);
     uc.get_data_mut().rt.datapackage = p;
@@ -181,54 +182,45 @@ pub fn init_memory_block(uc: &mut Emu) {
 }
 
 pub fn setup_memory_block(uc: &mut Emu, blk: u32, size: u32) {
-    let base = if size != 0 {
-        uc.get_data_mut()
-            .heap
-            .alloc(size, "memblock", false)
-            .unwrap_or(0)
-    } else {
-        0
-    };
+    if size as i32 <= 0 {
+        return;
+    }
+    let base = uc.get_data_mut().heap.alloc(size, "memblock", false).unwrap_or(0);
     if base != 0 {
         fill(uc, base, 0, size);
     }
+
+    if blk == uc.get_data().rt.gblock {
+        uc.get_data_mut().rt.pool_side.clear();
+    }
     uc.w32(blk, base);
     uc.w32(blk + 0x04, 0);
-    uc.w32(blk + 0x08, size);
-    runtime::install(uc, blk + 0x0c, "MB_Malloc", mb_malloc);
-    runtime::install(uc, blk + 0x10, "MB_Reset", mb_reset);
-    runtime::install(uc, blk + 0x14, "MB_Release", mb_release);
+
+    uc.w32(blk + 0x08, if base != 0 { size } else { 0 });
+    runtime::install(uc, blk + 0x0c, 0, "MB_Malloc", mb_malloc);
+    runtime::install(uc, blk + 0x10, 0, "MB_Reset", mb_reset);
+    runtime::install(uc, blk + 0x14, 0, "MB_Release", mb_release);
 }
 
-fn mb_malloc(uc: &mut Emu) {
-    let blk = uc.arg(0);
-    let n = uc.arg(1);
-    if blk == 0 {
-        uc.ret(0);
-        return;
-    }
-    let base = uc.r32(blk);
-    let ptr = uc.r32(blk + 4);
-    let total = uc.r32(blk + 8);
-    let size = (n + 3) & !3;
-    if ptr + size > total {
-        uc.ret(0);
-        return;
-    }
-    uc.w32(blk + 4, ptr + size);
-    crate::api::fill(uc, base + ptr, 0, size);
-    uc.ret(base + ptr);
+pub fn mb_malloc(uc: &mut Emu) {
+    let (blk, n) = (uc.arg(0), uc.arg(1));
+    let p = if blk != 0 { crate::api::mem::pool_alloc(uc, blk, n) } else { 0 };
+    uc.ret(p);
 }
 
-fn mb_reset(uc: &mut Emu) {
+pub fn mb_reset(uc: &mut Emu) {
     let blk = uc.arg(0);
     if blk != 0 {
-        uc.w32(blk + 4, 0);
+        crate::api::mem::pool_reset(uc, blk);
     }
     uc.ret(0);
 }
 
-fn mb_release(uc: &mut Emu) {
+pub fn mb_release(uc: &mut Emu) {
+    let blk = uc.arg(0);
+    if blk != 0 {
+        crate::api::mem::pool_release(uc, blk);
+    }
     uc.ret(0);
 }
 

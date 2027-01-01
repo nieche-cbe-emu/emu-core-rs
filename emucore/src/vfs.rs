@@ -9,7 +9,6 @@ pub const OPEN_FAIL: u32 = 0xFFFF_FFFF;
 pub const GLUE_PREFIXES: &[&str] = &[
     "dfwsms",
     "dfwmix",
-    "wpay",
     "cdlist",
     "cwstorecfg",
     "wstore_host",
@@ -61,6 +60,16 @@ pub const SELF_PATH: &str = "C:\\.nieche\\self.cbe";
 const SELF_NORM: &str = ".nieche/self.cbe";
 
 impl Vfs {
+
+    pub fn detached() -> Vfs {
+        Vfs {
+            root: PathBuf::from("."),
+            base: None,
+            handles: HashMap::new(),
+            self_path: None,
+        }
+    }
+
     pub fn new(root: PathBuf, base: Option<PathBuf>) -> Vfs {
         let _ = std::fs::create_dir_all(&root);
         let base = base.filter(|b| b.is_dir());
@@ -96,7 +105,8 @@ impl Vfs {
                 c => out.push(c),
             }
         }
-        out.join("/")
+        let rel = out.join("/");
+        if cfg!(windows) { win_safe(&rel) } else { rel }
     }
 
     pub fn host_path(&self, path: &str) -> PathBuf {
@@ -186,6 +196,14 @@ impl Vfs {
 
         if path.is_empty() || path.ends_with('\\') || path.ends_with('/') || hp.is_dir() {
             return OPEN_FAIL;
+        }
+
+        if writing && !m.contains('w') && !hp.exists() {
+            let src = self.resolve(path);
+            if src.is_file() {
+                mkparent(&hp);
+                let _ = std::fs::copy(src, &hp);
+            }
         }
         let create = m.contains('w') || m.contains('a');
 
@@ -290,8 +308,40 @@ impl Vfs {
             .unwrap_or(0) as u32
     }
 
+    pub fn truncate(&mut self, h: u32) -> bool {
+        let Some(f) = self.handles.get_mut(&h) else {
+            return false;
+        };
+        f.stream_position().is_ok_and(|p| f.set_len(p).is_ok())
+    }
+
     pub fn mkdir(&self, path: &str) -> bool {
         std::fs::create_dir_all(self.host_path(path)).is_ok()
+    }
+
+    fn disposable(&self, path: &str) -> Option<PathBuf> {
+        let rel = self.place(Self::norm(path)).to_lowercase();
+        let keep = format!("{}/", crate::api::fileio::COOLBAR_DIR.to_lowercase());
+        let whole = rel.is_empty() || keep.starts_with(&format!("{}/", rel.trim_end_matches('/')));
+        (!whole).then(|| self.host_path(path))
+    }
+
+    pub fn delete(&self, path: &str) -> bool {
+        self.rmdir(path) || self.disposable(path).is_some_and(|p| std::fs::remove_file(p).is_ok())
+    }
+
+    pub fn rmdir(&self, path: &str) -> bool {
+        self.disposable(path).is_some_and(|p| p.is_dir() && std::fs::remove_dir_all(p).is_ok())
+    }
+
+    pub fn rename(&self, path: &str, name: &str) -> bool {
+        let old = Self::norm(path);
+        let dir = old.rsplit_once('/').map_or("", |t| t.0);
+        let new = Self::norm(&format!("{dir}/{name}"));
+        let (Some(from), Some(to)) = (self.disposable(&old), self.disposable(&new)) else {
+            return false;
+        };
+        (new.to_lowercase() == old.to_lowercase() || !to.exists()) && std::fs::rename(from, to).is_ok()
     }
 }
 
@@ -325,6 +375,10 @@ fn ci_join(base: &Path, rel: &str) -> PathBuf {
     cur
 }
 
+fn win_safe(rel: &str) -> String {
+    rel.chars().map(|c| if c.is_control() || ":*?\"<>|".contains(c) { '_' } else { c }).collect()
+}
+
 fn mkparent(p: &Path) {
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);
@@ -342,6 +396,11 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn windows_names_cannot_switch_drives() {
+        assert_eq!(win_safe("a/D:evil/b?.txt"), "a/D_evil/b_.txt");
+    }
 
     #[test]
     fn qvga_dir_is_same_place() {
@@ -377,6 +436,44 @@ mod tests {
         ] {
             assert_eq!(Vfs::norm(raw), want, "norm({raw:?})");
         }
+    }
+
+    #[test]
+    fn rename_delete_and_truncate() {
+        let tmp = std::env::temp_dir().join(format!("nieche-vfs-del-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mut v = Vfs::new(tmp.clone(), None);
+        let put = |v: &mut Vfs, p: &str, b: &[u8]| {
+            let h = v.open(p, "w+");
+            v.write(h, b);
+            v.close(h);
+        };
+        put(&mut v, "CoolBar_H_QVGA\\a\\new.tmp", b"123456");
+        put(&mut v, "CoolBar_H_QVGA\\a\\old.dat", b"old");
+
+        assert!(!v.rename("CoolBar_H_QVGA\\a\\new.tmp", "OLD.dat"));
+        assert!(v.delete("CoolBar_H_QVGA\\a\\OLD.DAT"));
+        assert!(!v.delete("CoolBar_H_QVGA\\a\\old.dat"), "第二次就没得删了");
+        assert!(v.rename("CoolBar_H_QVGA\\a\\new.tmp", "old.dat"));
+        assert!(!v.rename("CoolBar_H_QVGA\\a\\new.tmp", "x"), "原来的名字已经没了");
+        let h = v.open(".system/MB_MSTAR_WQVGA/a/old.dat", "r+");
+        assert_eq!(v.read(h, 9), b"123456");
+        v.seek(h, 2, 0);
+        assert!(v.truncate(h));
+        assert_eq!(v.size(h), 2);
+        v.close(h);
+        assert!(!v.truncate(h));
+
+        put(&mut v, "down\\1\\x.cbe", b"x");
+        for keep in ["", "..\\..", "C:\\", ".system", "CoolBar_H_QVGA\\", ".SYSTEM\\mb_mstar_wqvga"] {
+            assert!(!v.rmdir(keep) && !v.delete(keep) && !v.rename(keep, "x"), "{keep:?} 不许动");
+        }
+        assert!(!v.rename("down\\1\\x.cbe", "..\\..") && !v.rename("down\\1\\x.cbe", ""));
+        assert!(v.rename("down\\1\\x.cbe", "X.CBE") && v.exists("down\\1\\x.cbe"), "只换大小写不算撞名");
+        assert!(!v.rmdir("down\\1\\x.cbe"), "文件不是目录");
+        assert!(v.rmdir("down") && !v.exists("down"));
+        assert!(v.exists("CoolBar_H_QVGA\\a\\old.dat"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

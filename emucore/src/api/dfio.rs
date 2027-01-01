@@ -120,7 +120,7 @@ pub fn get_stream_data(uc: &mut Emu) {
     }
 
     let comp = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
-    let raw = uc.read_upto(p, 9 + comp);
+    let raw = uc.read_upto(p, comp.saturating_add(9));
     let data = cbelib::unpack_entry(&raw).unwrap_or_default();
     let buf = uc
         .get_data_mut()
@@ -153,11 +153,7 @@ fn read_string_n(uc: &mut Emu, lenbytes: u32) {
     if ppos != 0 {
         uc.w32(ppos, pos + lenbytes + n);
     }
-    let p = uc
-        .get_data_mut()
-        .heap
-        .alloc(n + 1, "df_str", false)
-        .unwrap_or(0);
+    let p = crate::api::mem::gblock_alloc(uc, n + 1);
     if p != 0 {
         let mut v = s;
         v.push(0);
@@ -172,4 +168,37 @@ pub fn read_string(uc: &mut Emu) {
 
 pub fn read_string2(uc: &mut Emu) {
     read_string_n(uc, 4);
+}
+
+pub fn read_string_ex(uc: &mut Emu) {
+    let (out, buf, ppos) = (uc.arg(0), uc.arg(1), uc.arg(2));
+    let pos = if ppos != 0 { uc.r32(ppos) } else { 0 };
+    let n = uc.r8(buf + pos) as u32;
+    let mut s = uc.read_guest(buf + pos + 1, n as usize).unwrap_or_default();
+    s.push(0);
+    if ppos != 0 {
+        uc.w32(ppos, pos + 1 + n);
+    }
+    uc.setreg(0, out);
+    uc.setreg(1, n + 1);
+    crate::api::mem::df_malloc_in(uc);
+    let p = uc.r32(out);
+    if p != 0 {
+        uc.write(p, &s);
+    }
+    uc.ret(0);
+}
+
+pub fn file_read_string(uc: &mut Emu) {
+    let h = uc.arg(0);
+    if !is_file(uc, h) {
+        return read_string(uc);
+    }
+    let n = uc.get_data_mut().rt.vfs.read(h, 1).first().copied().unwrap_or(0);
+    let s = uc.get_data_mut().rt.vfs.read(h, n as usize);
+    let p = crate::api::mem::gblock_alloc(uc, n as u32 + 1);
+    if p != 0 && !s.is_empty() {
+        uc.write(p, &s);
+    }
+    uc.ret(p);
 }

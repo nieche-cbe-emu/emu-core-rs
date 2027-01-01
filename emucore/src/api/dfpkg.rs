@@ -1,4 +1,6 @@
 
+use std::borrow::Cow;
+
 use crate::machine::{Emu, Mach};
 use crate::mem::layout::{STACK_BASE, STACK_SIZE};
 use crate::runtime;
@@ -15,7 +17,6 @@ pub mod off {
     pub const IS_MOMENT_READ: u32 = 0x54;
     pub const FILE: u32 = 0x5c;
     pub const DATA_SIZE: u32 = 0x60;
-    pub const TXT_FILE_DATA: u32 = 0x64;
 }
 
 pub fn latin1(raw: &[u8]) -> String {
@@ -115,10 +116,12 @@ pub fn init_df_datapackage(uc: &mut Emu) {
     uc.get_data_mut().rt.dp_caps.insert(pkg, nsub);
     for &(o, name, f) in METHODS {
         if o < size {
-            if o == 0x44 && (uc.get_data().rt.gamelib_v3 || size == DP_SIZE_STACK) {
-                reserve_full_path(uc, pkg + o);
+
+            let gap = u32::from(uc.get_data().rt.gamelib_v3 || size == DP_SIZE_STACK);
+            if o == 0x44 && gap != 0 {
+                reserve_full_path(uc, gap);
             }
-            runtime::install(uc, pkg + o, name, f);
+            runtime::install(uc, pkg + o, gap, name, f);
         }
     }
     uc.ret(pkg);
@@ -126,8 +129,8 @@ pub fn init_df_datapackage(uc: &mut Emu) {
 
 const FULL_PATH_GAP: u32 = 0x34;
 
-fn reserve_full_path(uc: &mut Emu, field: u32) {
-    if uc.get_data().rt.installed.contains_key(&(field, "DP_GetFileID")) {
+fn reserve_full_path(uc: &mut Emu, layout: u32) {
+    if uc.get_data().rt.installed.contains_key(&(layout, "DP_GetFileID")) {
         return;
     }
     crate::machine::new_trap(uc, "dfDataPackageGetFullPath", Some(dp_full_path));
@@ -265,9 +268,6 @@ fn materialize(uc: &mut Emu, pkg: u32, key: &str, ents: &[(String, Vec<u8>)]) ->
             }
             uc.w32(offs_tbl + n * 4, cur);
             let v = (names_tbl, offs_tbl, data_p, cur);
-            if std::env::var("DPDBG").is_ok() {
-                eprintln!("MAT\t{key}\t{n}\t{data_p:#x}");
-            }
             uc.get_data_mut().rt.dp_cache.insert(key.to_string(), v);
             v
         }
@@ -403,7 +403,9 @@ fn attach_sub(uc: &mut Emu, pkg: u32, name: &str) {
         .unwrap_or(0);
     for j in 0..nf {
         let id = ((index as u32) << 8) + j;
-        uc.w16(ids + 2 * j, id as u16);
+        if ids != 0 {
+            uc.w16(ids + 2 * j, id as u16);
+        }
     }
     uc.w32(sub + SUB_FILE_ID_TABLE, ids);
     set_pkg_entries(uc, sub, &ents);
@@ -572,30 +574,31 @@ pub fn dp_locate(uc: &mut Emu) {
     uc.ret(v);
 }
 
-pub fn entries_opt(uc: &Emu, pkg: Option<u32>) -> Vec<(String, u32)> {
+pub fn entries_opt<'a>(uc: &'a Emu<'_>, pkg: Option<u32>) -> Cow<'a, [(String, u32)]> {
     let rt = &uc.get_data().rt;
     if let Some(p) = pkg.or(Some(rt.datapackage).filter(|&d| d != 0)) {
         if let Some((_, v)) = rt.pkg_entries.iter().find(|(k, _)| *k == p) {
-            return v.clone();
+            return Cow::Borrowed(v);
         }
         if let Some(sh) = foreign_now(uc, p) {
-            return sh.2.clone();
+            return Cow::Borrowed(&sh.2);
         }
         if let Some(v) = live_entries(uc, p) {
-            return v;
+            return Cow::Owned(v);
         }
     }
     if let Some((_, v)) = rt.pkg_entries.first() {
-        return v.clone();
+        return Cow::Borrowed(v);
     }
     let a = rt.res.as_ref().or(rt.icons.as_ref());
-    a.map(|a| {
+    let v = a.map(|a| {
         a.entries
             .iter()
             .map(|e| (e.name.clone(), e.size as u32))
             .collect()
     })
-    .unwrap_or_default()
+    .unwrap_or_default();
+    Cow::Owned(v)
 }
 
 fn live_entries(uc: &Emu, pkg: u32) -> Option<Vec<(String, u32)>> {
@@ -646,7 +649,7 @@ fn idx_of(uc: &Emu, pkg: u32, id: u32) -> u32 {
     }
 }
 
-pub fn entries_for(uc: &Emu, pkg: u32) -> Vec<(String, u32)> {
+pub fn entries_for<'a>(uc: &'a Emu<'_>, pkg: u32) -> Cow<'a, [(String, u32)]> {
     entries_opt(uc, Some(pkg))
 }
 
@@ -654,8 +657,8 @@ pub fn dp_file_id(uc: &mut Emu) {
     let raw = uc.cstr(uc.arg(1), 256).unwrap_or_default();
     let name = latin1(&raw);
     let pkg = uc.arg(0);
-    let ents = entries_for(uc, pkg);
-    match ents.iter().position(|(n, _)| *n == name) {
+    let hit = entries_for(uc, pkg).iter().position(|(n, _)| *n == name);
+    match hit {
         Some(i) => uc.ret(id_of(uc, pkg, i) & 0xFFFF),
 
         None => uc.ret(0xFFFF),
@@ -693,8 +696,8 @@ pub fn dp_get_file(uc: &mut Emu) {
     let pkg = uc.arg(0);
     let raw = uc.cstr(uc.arg(1), 256).unwrap_or_default();
     let name = latin1(&raw);
-    let ents = entries_for(uc, pkg);
-    let Some(i) = ents.iter().position(|(n, _)| *n == name) else {
+    let hit = entries_for(uc, pkg).iter().position(|(n, _)| *n == name);
+    let Some(i) = hit else {
         uc.ret(0);
         return;
     };
@@ -803,7 +806,7 @@ pub fn entry_bytes_by_name(uc: &Emu, name: &str) -> Option<Vec<u8>> {
     let size = ents[i].1 as usize;
     let p = res_ptr(uc, i);
     if p != 0 {
-        return uc.mem_read_as_vec(p as u64, size).ok();
+        return uc.read_guest(p, size).ok();
     }
     let rt = &uc.get_data().rt;
     rt.res
@@ -848,14 +851,6 @@ pub fn df_res_by_name(uc: &mut Emu) {
     let raw = uc.cstr(uc.arg(0), 256).unwrap_or_default();
     let name = latin1(&raw);
     let p = res_index(uc, &name).map(|i| res_ptr(uc, i)).unwrap_or(0);
-    if std::env::var("RESDBG").is_ok() {
-        let pkg = uc.get_data().rt.datapackage;
-        let data = if pkg != 0 { uc.r32(pkg + off::FILE_DATA) } else { 0 };
-        let offs = if pkg != 0 { uc.r32(pkg + off::FILE_OFFSET_TABLE) } else { 0 };
-        let n = entries_opt(uc, None).len();
-        eprintln!("RES\t{name}\tidx={:?}\tpkg={pkg:#x}\tdata={data:#x}\toffs={offs:#x}\tn={n}\t-> {p:#x}",
-                  res_index(uc, &name));
-    }
     uc.ret(p);
 }
 
@@ -911,5 +906,5 @@ pub fn entry_data(uc: &Emu, i: usize) -> Option<Vec<u8>> {
     if p == 0 {
         return None;
     }
-    uc.mem_read_as_vec(p as u64, *size as usize).ok()
+    uc.read_guest(p, *size as usize).ok()
 }

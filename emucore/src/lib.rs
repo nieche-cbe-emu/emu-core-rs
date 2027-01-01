@@ -2,11 +2,13 @@
 pub mod api;
 pub mod audio;
 pub mod cheat;
+pub mod clock;
 pub mod font;
 pub mod gfx;
 pub mod machine;
 pub mod mem;
 pub mod runtime;
+pub mod screens;
 pub mod session;
 pub mod vfs;
 pub mod vmspec;

@@ -13,3 +13,6 @@ unicorn-engine = { version = "2.1", default-features = false, features = ["arch_
 capstone = "0.13"
 
 encoding_rs = "0.8"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

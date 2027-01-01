@@ -103,7 +103,7 @@ fn text(uc: &Emu, p: u32) -> Vec<u8> {
     uc.cstr(p, 4096).unwrap_or_default()
 }
 
-fn atof(s: &[u8]) -> f64 {
+pub(super) fn atof(s: &[u8]) -> f64 {
     let s = String::from_utf8_lossy(s);
     let s = s.trim_start();
     let end = s
@@ -234,6 +234,10 @@ impl Rd<'_> {
     fn u8(&mut self) -> Option<i32> {
         self.take(1).map(|b| b[0] as i32)
     }
+
+    fn peek(&self) -> usize {
+        self.0.get(self.1).copied().unwrap_or(0) as usize
+    }
     fn i16(&mut self) -> Option<i32> {
         self.take(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as i32)
     }
@@ -255,8 +259,10 @@ impl Rd<'_> {
     }
 }
 
-fn parse(d: &[u8], prio: i32) -> Option<(Thread, Vec<Vec<u8>>)> {
+fn parse(d: &[u8], prio: i32) -> Option<(Thread, Vec<Vec<u8>>, u32)> {
     let mut r = Rd(d, 0);
+    let mut room = 0u32;
+    let mut take = |each: usize, n: usize| room = room.saturating_add((each * n + 3) as u32 & !3);
     if r.take(4)? != b"XSE0" {
         return None;
     }
@@ -265,6 +271,7 @@ fn parse(d: &[u8], prio: i32) -> Option<(Thread, Vec<Vec<u8>>)> {
         n if n <= 0 => 128,
         n => n.min(0x10000),
     };
+    take(40, stack as usize);
     let globals = r.i32()?.clamp(0, 0x10000);
     let has_main = r.u8()? != 0;
     let main = r.i32()?.max(0) as usize;
@@ -277,6 +284,7 @@ fn parse(d: &[u8], prio: i32) -> Option<(Thread, Vec<Vec<u8>>)> {
         _ => slice,
     };
     let n = r.count()?;
+    take(12, n);
     let mut instrs = Vec::with_capacity(n);
     for _ in 0..n {
         let op = r.i16()?;
@@ -301,22 +309,32 @@ fn parse(d: &[u8], prio: i32) -> Option<(Thread, Vec<Vec<u8>>)> {
             }
             ops.push(v);
         }
+        take(40, ops.len());
         instrs.push(Instr { op, ops });
     }
     let mut strs = Vec::new();
-    for _ in 0..r.count()? {
+    let n = r.count()?;
+    take(4, n);
+    for _ in 0..n {
         let n = usize::try_from(r.i32()?).ok()?;
         strs.push(r.take(n)?.to_vec());
+        take(1, n + 1);
     }
     let mut funcs = Vec::new();
-    for _ in 0..r.count()? {
+    let n = r.count()?;
+    take(20, n);
+    for _ in 0..n {
         let entry = r.i32()?;
         let params = r.u8()?;
         let local = r.i32()?.clamp(0, 0x10000);
+        take(1, r.peek() + 1);
         funcs.push(Func { entry, local, frame: params + local + 1, name: r.name()? });
     }
     let mut hosts = Vec::new();
-    for _ in 0..r.count()? {
+    let n = r.count()?;
+    take(4, n);
+    for _ in 0..n {
+        take(1, r.peek() + 1);
         hosts.push(r.name()?);
     }
     let t = Thread {
@@ -336,7 +354,7 @@ fn parse(d: &[u8], prio: i32) -> Option<(Thread, Vec<Vec<u8>>)> {
         top: 0,
         frame: 0,
     };
-    Some((t, strs))
+    Some((t, strs, room))
 }
 
 fn thread<'a>(uc: &'a mut Emu<'_>, i: u32) -> Option<&'a mut Thread> {
@@ -386,7 +404,8 @@ pub fn load(uc: &mut Emu) {
 pub fn load_named(uc: &mut Emu, name: &str, prio: i32) -> Option<u32> {
     let slot = xs(uc).threads.iter().position(Option::is_none)?;
     let id = dfpkg::res_id_of_name(uc, name)?;
-    let (mut t, strs) = parse(&dfpkg::entry_bytes_by_id(uc, id)?, prio)?;
+    let (mut t, strs, room) = parse(&dfpkg::entry_bytes_by_id(uc, id)?, prio)?;
+    crate::api::mem::gblock_reserve(uc, room);
     let ptrs: Vec<u32> = strs
         .iter()
         .map(|s| intern(uc, s.split(|c| *c == 0).next().unwrap_or(&[])))
@@ -750,9 +769,9 @@ pub fn unpause(uc: &mut Emu) {
 
 pub fn register(uc: &mut Emu) {
     let (i, name, f) = (uc.arg(0) as i32, text(uc, uc.arg(1)), uc.arg(2));
-    let x = xs(uc);
-    if x.host_api.len() < 64 {
-        x.host_api.push((i, name, f));
+    if xs(uc).host_api.len() < 64 {
+        crate::api::mem::gblock_reserve(uc, name.len() as u32 + 1);
+        xs(uc).host_api.push((i, name, f));
     }
     uc.ret(0);
 }
@@ -847,7 +866,9 @@ mod tests {
         d.extend([0, 0, 0, 0, 0, 2, 0, 0, 0, 4]);
         d.extend(b"MAIN");
         d.extend(0i32.to_le_bytes());
-        let (mut t, _) = parse(&d, 0).unwrap();
+        let (mut t, _, room) = parse(&d, 0).unwrap();
+
+        assert!(room >= 40 * t.stack.len() as u32 && room % 4 == 0);
         t.reset();
         assert_eq!((t.instrs.len(), t.slice, t.top, t.find(b"main")), (1, 40, 4, Some(0)));
         assert!(parse(&d[..d.len() - 5], 0).is_none());

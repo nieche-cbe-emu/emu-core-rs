@@ -8,11 +8,15 @@ pub struct Audio {
     pub state: u32,
     pub volume: u32,
     pub ends_at: u64,
+
+    pub dur: u64,
+
+    pub paused_at: u64,
     pub looping: bool,
 
     pub outdir: Option<std::path::PathBuf>,
 
-    pub dumped: std::collections::HashMap<(String, usize), String>,
+    pub dumped: std::collections::HashMap<(String, u64), String>,
 
     pub events: Vec<String>,
 }
@@ -94,7 +98,7 @@ pub fn wav_duration_ms(d: &[u8]) -> u64 {
             data = ln.min(n - o - 8) as u64;
             break;
         }
-        o += 8 + ln + (ln & 1);
+        o = o.saturating_add(ln).saturating_add(8 + (ln & 1)).min(n);
     }
     if rate > 0 && data > 0 {
         return (data * 1000 / rate).max(100);
@@ -108,12 +112,13 @@ pub fn midi_duration_ms(d: &[u8]) -> u64 {
     }
     let div = i16::from_be_bytes([d[12], d[13]]) as i64;
     let mut ticks_total: u64 = 0;
-    let mut tempo: u64 = 500_000;
+
+    let mut tempos: Vec<(u64, u64)> = vec![(0, 500_000)];
     let mut o = 14usize;
     while o + 8 <= d.len() {
         let tag = &d[o..o + 4];
         let ln = u32::from_be_bytes([d[o + 4], d[o + 5], d[o + 6], d[o + 7]]) as usize;
-        let end = (o + 8 + ln).min(d.len());
+        let end = (o + 8).saturating_add(ln).min(d.len());
         let body = &d[(o + 8).min(d.len())..end];
         if tag == b"MTrk" {
             let (mut t, mut p, mut run) = (0u64, 0usize, 0u8);
@@ -127,7 +132,7 @@ pub fn midi_duration_ms(d: &[u8]) -> u64 {
                         break;
                     }
                 }
-                t += dt;
+                t = t.saturating_add(dt);
                 if p >= body.len() {
                     break;
                 }
@@ -154,11 +159,10 @@ pub fn midi_duration_ms(d: &[u8]) -> u64 {
                         }
                     }
                     if mt == 0x51 && ln2 == 3 && p + 3 <= body.len() {
-                        tempo = ((body[p] as u64) << 16)
-                            | ((body[p + 1] as u64) << 8)
-                            | body[p + 2] as u64;
+                        let v = u32::from_be_bytes([0, body[p], body[p + 1], body[p + 2]]);
+                        tempos.push((t, v as u64));
                     }
-                    p += ln2;
+                    p = p.saturating_add(ln2);
                 } else if matches!(st & 0xF0, 0xC0 | 0xD0) {
                     p += 1;
                 } else if st & 0xF0 == 0xF0 {
@@ -169,10 +173,16 @@ pub fn midi_duration_ms(d: &[u8]) -> u64 {
             }
             ticks_total = ticks_total.max(t);
         }
-        o += 8 + ln;
+        o = end;
     }
     if div > 0 && ticks_total > 0 {
-        return ticks_total * tempo / div as u64 / 1000;
+        tempos.sort_by_key(|t| t.0);
+        let mut us = 0u128;
+        for (i, &(at, tempo)) in tempos.iter().enumerate() {
+            let next = tempos.get(i + 1).map_or(ticks_total, |n| n.0);
+            us += next.saturating_sub(at) as u128 * tempo as u128;
+        }
+        return (us / div as u128 / 1000).min(3_600_000) as u64;
     }
     1000
 }
@@ -181,23 +191,30 @@ impl Audio {
 
     fn dump(&mut self, data: &[u8], name: &str) -> Option<String> {
         let dir = self.outdir.clone()?;
-        let key = (name.to_string(), data.len());
+        let sum = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            data.hash(&mut h);
+            h.finish()
+        };
+        let key = (name.to_string(), sum);
         if let Some(p) = self.dumped.get(&key) {
             return Some(p.clone());
         }
         std::fs::create_dir_all(&dir).ok()?;
         let ext = sniff(data);
-        let base = name
-            .to_lowercase()
-            .ends_with(&format!(".{ext}"))
-            .then(|| &name[..name.len() - ext.len() - 1])
-            .unwrap_or(name);
+        let base = match name.rsplit_once('.') {
+            Some((b, e)) if e.eq_ignore_ascii_case(ext) => b,
+            _ => name,
+        };
 
         let safe: String = base
             .chars()
-            .map(|c| if c == '/' || c == '\\' { '_' } else { c })
+            .map(|c| if c.is_control() || "/\\:*?\"<>|".contains(c) { '_' } else { c })
             .collect();
-        let path = dir.join(format!("{safe}.{ext}"));
+
+        let tail = if self.dumped.keys().any(|k| k.0 == name) { format!("-{sum:016x}") } else { String::new() };
+        let path = dir.join(format!("{safe}{tail}.{ext}"));
         std::fs::write(&path, data).ok()?;
         let p = path.to_string_lossy().to_string();
         self.dumped.insert(key, p.clone());
@@ -218,6 +235,7 @@ impl Audio {
         self.looping = looping;
         self.state = PLAYING;
         self.ends_at = now + dur;
+        self.dur = dur;
         let kind = sniff(data);
         let path = self.dump(data, name);
         self.events.push(format!(
@@ -234,11 +252,26 @@ impl Audio {
         1
     }
 
+    pub fn pause(&mut self, now: u64) {
+        if self.state == PLAYING {
+            self.state = PAUSED;
+            self.paused_at = now;
+            self.events.push("{\"op\":\"pause\"}".to_string());
+        }
+    }
+
+    pub fn resume(&mut self, now: u64) {
+        if self.state == PAUSED {
+            self.state = PLAYING;
+            self.ends_at += now.saturating_sub(self.paused_at);
+            self.events.push("{\"op\":\"resume\"}".to_string());
+        }
+    }
+
     pub fn tick(&mut self, now: u64) {
         if self.state == PLAYING && now >= self.ends_at {
             if self.looping {
-                let d = self.ends_at.saturating_sub(now);
-                self.ends_at = now + if d == 0 { 1000 } else { d };
+                self.ends_at = now + self.dur.max(1);
             } else {
                 self.state = STOPPED;
                 self.events.push("{\"op\":\"stop\"}".to_string());
@@ -299,6 +332,48 @@ mod tests {
         assert_eq!(mp3_duration_ms(&id3(1024, &mp3(0xFB, 0x90, 4096))), 4096 * 8 / 128);
         assert_eq!(mp3_duration_ms(&[0xFF]), 500);
         assert_eq!(mp3_duration_ms(&[0x11; 8000]), 8000 * 8 / 32);
+    }
+
+    #[test]
+    fn midi_tempo_changes_are_integrated() {
+
+        let mut trk = vec![0, 0xFF, 0x51, 3, 0x0F, 0x42, 0x40];
+        trk.extend([0x83, 0x60, 0xFF, 0x51, 3, 0x03, 0xD0, 0x90]);
+        trk.extend([0x83, 0x60, 0xFF, 0x2F, 0]);
+        let mut d = b"MThd\0\0\0\x06\0\0\0\x01\x01\xE0MTrk".to_vec();
+        d.extend((trk.len() as u32).to_be_bytes());
+        d.extend(&trk);
+        assert_eq!(midi_duration_ms(&d), 1250);
+
+        d[18..22].copy_from_slice(&[0xFF; 4]);
+        assert_eq!(midi_duration_ms(&d), 1250);
+    }
+
+    #[test]
+    fn same_name_different_sound_gets_its_own_file() {
+        let dir = std::env::temp_dir().join(format!("nieche-audio-{}", std::process::id()));
+        let mut a = Audio { outdir: Some(dir.clone()), ..Default::default() };
+        let (x, y) = (wav(8000, 800), { let mut v = wav(8000, 800); v[50] = 9; v });
+        let p = a.dump(&x, "data1").unwrap();
+        let q = a.dump(&y, "data1").unwrap();
+        assert_ne!(p, q);
+        assert_eq!(a.dump(&x, "data1").unwrap(), p);
+        assert_eq!(std::fs::read(&q).unwrap(), y);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pause_defers_the_end() {
+        let mut a = Audio::default();
+        a.play_data(&wav(8000, 8000), false, 0, "x");
+        a.pause(500);
+        a.tick(5000);
+        assert_eq!(a.state, PAUSED);
+        a.resume(5000);
+        a.tick(5400);
+        assert_eq!(a.state, PLAYING);
+        a.tick(5500);
+        assert_eq!(a.state, STOPPED);
     }
 
     #[test]

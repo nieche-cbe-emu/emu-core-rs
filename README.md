@@ -11,7 +11,7 @@ macOS、Windows、Android 三个外壳跑的都是这一份代码。
 - 容器与资源解码：两种头（`magic` 4 / 8）、多包容器、图片（原始 RGB565 / GIF 变体 / PNG）、9 位距离 LZ77 脚本流
 - 两代模块入口 ABI：新 SDK 的 screen 模型与老 SDK 的数字系统调用
 - 大端（BE-32）模块；模块自声明屏幕尺寸时自动认领
-- 约 280 个宿主 API，按固件符号名注册
+- 约 570 个宿主 API，按固件符号名注册
 - 输入整形集中在核心：按键边沿、短按锁存、触摸排队、长按自动重复、软键两段式
 - 三种对外形态：C ABI 动态库、无界面 `engine` 进程、Python ctypes 绑定
 
@@ -31,7 +31,8 @@ cargo build --release
 |---|---|
 | `libnieche.dylib` / `nieche.dll` / `libnieche.so` | C ABI 动态库，接口见 `emuffi/nieche.h` |
 | `engine` | 无界面引擎进程，stdin 收命令、stdout 吐二进制帧 |
-| `ffitest` / `bootcmp` / `layout` / `cbedump` | 与 Python 参照实现比对用 |
+| `framecmp` | 跑若干帧，输出逐帧的画面与调用序列指纹，回归用 |
+| `ffitest` | 只经由 C ABI 跑一遍，输出逐帧画面指纹 |
 
 ## 快速开始
 
@@ -49,10 +50,25 @@ stdout 分组（小端）：
 | `FRM0` | `u32` 帧号 + `u16` 宽 + `u16` 高 + `u32` 长度 + RGB565 帧缓冲 |
 | `LOG0` | `u32` 长度 + UTF-8 文本 |
 | `AUD0` | `u32` 长度 + UTF-8 JSON |
+| `INP0` | `u32` 长度 + UTF-8 JSON，模块要输入文字，答复前停着 |
 | `EXT0` | `u32` 长度 + `module` |
 
+`AUD0` 的 `op` 取 `play` / `pause` / `resume` / `stop`；`play` 另带 `path`、`ext`、`loop`、`name`。
+
 stdin 每行一个 JSON：`{"keys": 掩码}`、`{"touch": [x, y, "down|move|up"]}`、
-`{"soft": "left|right"}`、`{"fps": 30}`、`{"quit": true}`。
+`{"soft": "left|right"}`、`{"fps": 30}`、`{"input": "文字"}`（`null` 为取消）、`{"quit": true}`。
+
+按键掩码的位：
+
+| 位 | 键 |
+|---|---|
+| 0–9 | 数字 0–9 |
+| 10、11 | `#`、`*` |
+| 12、13 | 左软键、右软键 |
+| 14 | 确定 |
+| 15、16、17、18 | 左、右、上、下 |
+| 19、20 | 音量加、音量减 |
+| 31 | 呼叫 |
 
 ### Python 绑定
 
@@ -60,7 +76,7 @@ stdin 每行一个 JSON：`{"keys": 掩码}`、`{"touch": [x, y, "down|move|up"]
 import nieche                    # python/nieche.py
 
 s = nieche.NiecheSession("game.cbe").boot()
-s.set_keys(1 << 0)               # 按键是位掩码
+s.set_keys(1 << 14)              # 按住确定键
 px = s.step()                    # 返回小端 RGB565 帧缓冲
 w, h = s.size
 s.stop()                         # 必须调用：模块在 AppStop 里落存档
@@ -106,9 +122,7 @@ nieche_close(s);
 cargo test --release
 ```
 
-逐帧差分工具在 [emu-tools](https://github.com/nieche-cbe-emu/emu-tools)，
-参照实现是 [emu-core-py](https://github.com/nieche-cbe-emu/emu-core-py)。
-35 个模块语料上：60 帧完全一致 35/35，300 帧 35/35。
+`framecmp <module.cbe> [帧数]` 对同一个模块每次输出相同，改动前后各跑一遍即可比出画面或调用序列的变化。
 
 ## 说明
 

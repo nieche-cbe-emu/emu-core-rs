@@ -19,6 +19,8 @@ fn main() -> ExitCode {
             println!("ERROR open");
             return ExitCode::from(1);
         }
+
+        (*s).set_clock(1_262_304_000, 60_000, 1);
         if nieche::nieche_boot(s) != 1 {
             println!("ERROR boot");
             return ExitCode::from(1);

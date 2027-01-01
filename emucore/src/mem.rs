@@ -27,7 +27,7 @@ pub struct Bump {
     pub size: u32,
     pub cur: u32,
 
-    blocks: std::collections::HashMap<u32, (u32, String)>,
+    blocks: std::collections::HashMap<u32, (u32, &'static str)>,
 
     freelist: Vec<(u32, u32)>,
 }
@@ -46,7 +46,7 @@ impl Bump {
         }
     }
 
-    pub fn alloc(&mut self, n: u32, tag: &str, strict: bool) -> Result<u32, String> {
+    pub fn alloc(&mut self, n: u32, tag: &'static str, strict: bool) -> Result<u32, String> {
         if n > Self::MAX_ALLOC {
             return if strict {
                 Err(format!("单次分配 {n:#x} 过大（tag={tag}）"))
@@ -63,7 +63,7 @@ impl Bump {
                 } else {
                     self.freelist.remove(i);
                 }
-                self.blocks.insert(p, (n, tag.to_string()));
+                self.blocks.insert(p, (n, tag));
                 return Ok(p);
             }
         }
@@ -80,18 +80,24 @@ impl Bump {
         }
         let p = self.cur;
         self.cur += n;
-        self.blocks.insert(p, (n, tag.to_string()));
+        self.blocks.insert(p, (n, tag));
         Ok(p)
     }
 
     pub fn free(&mut self, p: u32) {
-        let n = match self.blocks.remove(&p) {
-            Some((n, _)) => n,
-            None => return,
+        let Some((n, _)) = self.blocks.remove(&p) else {
+            return;
         };
         if p + n == self.cur {
 
             self.cur = p;
+            while let Some(&(a, sz)) = self.freelist.last() {
+                if a + sz != self.cur {
+                    break;
+                }
+                self.cur = a;
+                self.freelist.pop();
+            }
             return;
         }
         let i = self.freelist.partition_point(|&(a, _)| a < p);
@@ -101,8 +107,7 @@ impl Bump {
         while j + 1 < self.freelist.len()
             && self.freelist[j].0 + self.freelist[j].1 == self.freelist[j + 1].0
         {
-            let (b, sb) = self.freelist.remove(j + 1);
-            let _ = b;
+            let (_, sb) = self.freelist.remove(j + 1);
             self.freelist[j].1 += sb;
         }
 
@@ -114,7 +119,7 @@ impl Bump {
     }
 
     pub fn block_size(&self, p: u32) -> Option<u32> {
-        self.blocks.get(&p).map(|&(n, _)| n)
+        self.blocks.get(&p).map(|b| b.0)
     }
 
     pub fn used(&self) -> u32 {
@@ -123,6 +128,16 @@ impl Bump {
 
     pub fn live_blocks(&self) -> usize {
         self.blocks.len()
+    }
+
+    pub fn by_tag(&self) -> Vec<(&'static str, usize, u64)> {
+        let mut m = std::collections::BTreeMap::<&'static str, (usize, u64)>::new();
+        for &(n, tag) in self.blocks.values() {
+            let e = m.entry(tag).or_default();
+            e.0 += 1;
+            e.1 += n as u64;
+        }
+        m.into_iter().map(|(t, (c, b))| (t, c, b)).collect()
     }
 
     pub fn free_blocks(&self) -> usize {
@@ -219,6 +234,17 @@ mod tests {
         assert_eq!(b.cur, c);
         assert_eq!(b.alloc(0x100, "e", true).unwrap(), c);
         let _ = a;
+    }
+
+    #[test]
+    fn bump_top_pop_swallows_trailing_hole() {
+        let mut b = Bump::new(0x4000_0000, 0x1000);
+        let a = b.alloc(0x100, "a", true).unwrap();
+        let c = b.alloc(0x100, "c", true).unwrap();
+        b.free(a);
+        b.free(c);
+        assert_eq!((b.cur, b.free_blocks()), (0x4000_0000, 0));
+        assert_eq!(b.alloc(0x200, "big", true).unwrap(), a);
     }
 
     #[test]

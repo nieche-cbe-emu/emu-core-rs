@@ -12,15 +12,18 @@ pub fn start_timer(uc: &mut Emu) {
 }
 
 pub fn stop_timer(uc: &mut Emu) {
-    let tid = uc.arg(0);
-    uc.get_data_mut().rt.timers.retain(|t| t.id != tid);
+    runtime::stop_timer(uc, uc.arg(0));
     uc.ret(0);
 }
 
-pub fn is_focus(uc: &mut Emu) {
-    let s = uc.arg(0);
-    let top = uc.get_data().rt.screens.last().map(|&(x, _, _)| x);
-    uc.ret(u32::from(top == Some(s)));
+const WPAY_APP: u32 = 9990;
+
+pub fn is_inner_app(uc: &mut Emu) {
+    uc.ret(u32::from(uc.arg(0) & 0xFFFF == WPAY_APP));
+}
+
+pub fn inner_app_ver(uc: &mut Emu) {
+    uc.ret(if uc.arg(0) & 0xFFFF == WPAY_APP { 0xFF } else { 0 });
 }
 
 pub fn get_imei(uc: &mut Emu) {
@@ -52,23 +55,69 @@ pub fn set_fps(uc: &mut Emu) {
     uc.ret(0);
 }
 
-pub fn res_get_txt(uc: &mut Emu) {
-    let cur = uc.get_data().rt.emptystr;
-    let p = if cur != 0 {
-        cur
-    } else {
-        let a = uc
-            .get_data_mut()
-            .heap
-            .alloc(4, "emptystr", false)
-            .unwrap_or(0);
-        if a != 0 {
-            uc.w32(a, 0);
+const SYS_TXT: [&str; 22] = [
+    "确定", "返回", "取消", "帮助", "选项", "设置", "添加", "开启", "关闭", "更新", "删除",
+    "下一页", "操作成功", "操作失败", "更新失败", "连接失败", "未找到相关资源", "下载乐园",
+    "预览", "下载", "请稍候...", "下载中",
+];
+
+const TXT: u8 = 5;
+
+fn keep_txt(uc: &mut Emu, id: u32, s: Option<Vec<u8>>) -> u32 {
+    let (id, mut s) = s.map_or((u32::MAX, Vec::new()), |s| (id, s));
+    if let Some(&p) = uc.get_data().rt.txts.get(&id) {
+        return p;
+    }
+    s.push(0);
+    let p = uc.get_data_mut().heap.alloc(s.len() as u32, "txt", false).unwrap_or(0);
+    if p != 0 {
+        uc.write(p, &s);
+        uc.get_data_mut().rt.txts.insert(id, p);
+    }
+    p
+}
+
+pub fn res_def_txt(uc: &mut Emu) {
+    let id = uc.arg(0);
+    let p = match uc.get_data().rt.txts.get(&id) {
+        Some(&p) => p,
+        None => {
+            let s = if id >= 0xFFF {
+                let s = SYS_TXT.get((id - 0xFFF).wrapping_sub(28) as usize);
+                s.map(|s| crate::api::text::gb18030_encode(s))
+            } else {
+                let rt = &uc.get_data().rt;
+                let a = rt.res.as_ref().or(rt.icons.as_ref());
+                let d = a.and_then(|a| a.entries.get(id as usize)).map(|e| &e.data[..]);
+                d.filter(|d| d.first() == Some(&TXT))
+                    .and_then(|d| d[1..].split(|&c| c == 0).next())
+                    .map(|t| t.to_vec())
+            };
+            keep_txt(uc, id, s)
         }
-        uc.get_data_mut().rt.emptystr = a;
-        a
     };
     uc.ret(p);
+}
+
+fn with_package(uc: &mut Emu, pkg: u32, f: impl FnOnce(&mut Emu)) {
+    let cur = uc.get_data().rt.datapackage;
+    if pkg != 0 {
+        uc.get_data_mut().rt.datapackage = pkg;
+    }
+    f(uc);
+    uc.get_data_mut().rt.datapackage = cur;
+}
+
+pub fn res_game_txt(uc: &mut Emu) {
+    crate::api::dfpkg::df_res_by_id(uc);
+    let q = uc.reg(0);
+    let p = if q != 0 && uc.r8(q) == TXT { q + 1 } else { keep_txt(uc, 0, None) };
+    uc.ret(p);
+}
+
+pub fn res_package_txt(uc: &mut Emu) {
+    let pkg = uc.arg(1);
+    with_package(uc, pkg, res_game_txt);
 }
 
 pub fn get_data_package(uc: &mut Emu) {
@@ -108,7 +157,8 @@ pub fn create_image(uc: &mut Emu) {
 }
 
 pub const PRJ: &str = "7835";
-pub const SMSC: &str = "+8613800100500";
+
+pub const SMSC: &str = "13800100500";
 
 pub fn free_space(uc: &mut Emu) {
     uc.ret(64 * 1024 * 1024);
@@ -129,9 +179,37 @@ pub fn get_smsc(uc: &mut Emu) {
     if p != 0 {
         let mut v = SMSC.as_bytes().to_vec();
         v.push(0);
+        v.truncate((uc.arg(1) as usize).max(1));
         uc.write(p, &v);
     }
-    uc.ret(SMSC.len() as u32);
+    uc.ret(1);
+}
+
+pub fn get_prj_custom(uc: &mut Emu) {
+    let p = uc.arg(0);
+    if p != 0 {
+        uc.write(p, b"NIECHE00");
+    }
+    uc.ret(0);
+}
+
+pub fn key_num(uc: &mut Emu) {
+    uc.ret(3);
+}
+
+pub fn platform_type(uc: &mut Emu) {
+    uc.ret(14);
+}
+
+pub fn set_font_type(uc: &mut Emu) {
+    let t = uc.arg(0) & 0xFF;
+    uc.get_data_mut().rt.font_type = t;
+    uc.ret(0);
+}
+
+pub fn get_font_type(uc: &mut Emu) {
+    let t = uc.get_data().rt.font_type;
+    uc.ret(t);
 }
 
 pub fn write_empty(uc: &mut Emu) {
@@ -142,78 +220,16 @@ pub fn write_empty(uc: &mut Emu) {
     uc.ret(0);
 }
 
-pub fn audio_supported(uc: &mut Emu) {
-    uc.ret(1);
-}
-
-pub fn strnicmp(uc: &mut Emu) {
-    let n = uc.arg(2) as usize;
-    let a: Vec<u8> = uc
-        .cstr(uc.arg(0), 512)
-        .unwrap_or_default()
-        .into_iter()
-        .take(n)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    let b: Vec<u8> = uc
-        .cstr(uc.arg(1), 512)
-        .unwrap_or_default()
-        .into_iter()
-        .take(n)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    uc.ret(u32::from(a != b));
-}
-
-pub fn block_malloc(uc: &mut Emu) {
-    let size = uc.arg(1);
-    let p = if size != 0 {
-        uc.get_data_mut()
-            .heap
-            .alloc(size, "gblock", false)
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    if p != 0 {
-        crate::api::fill(uc, p, 0, size);
-    }
-    uc.ret(p);
-}
-
-pub fn screen_notify_loadres(uc: &mut Emu) {
-    let scr = uc.arg(0);
-    if scr != 0 {
-        let f = uc.r32(scr + 4 * runtime::S_LOADRES);
-        runtime::defer(uc, f, vec![0], "screenLoadResource");
+pub fn company_ex(uc: &mut Emu) {
+    let (p, n) = (uc.arg(1), uc.arg(2) & 0xFFFF);
+    if p != 0 && n != 0 {
+        uc.write(p, &[0]);
     }
     uc.ret(0);
 }
 
-pub const NETREQUEST_ERROR: u32 = 9;
-
-fn http(uc: &mut Emu, url_ptr: u32, cb: u32, out: u32) {
-    let _ = url_ptr;
-    let h = {
-        let d = &mut uc.get_data_mut().rt;
-        d.nethandle += 1;
-        d.nethandle
-    };
-    if out != 0 {
-        uc.w32(out, h);
-    }
-    runtime::defer(uc, cb, vec![0, 0, 0, NETREQUEST_ERROR], "netCallBack(离线)");
+pub fn audio_supported(uc: &mut Emu) {
     uc.ret(1);
-}
-
-pub fn get_http(uc: &mut Emu) {
-    let (u, c, o) = (uc.arg(0), uc.arg(1), uc.arg(2));
-    http(uc, u, c, o);
-}
-
-pub fn post_http(uc: &mut Emu) {
-    let (u, c, o) = (uc.arg(0), uc.arg(3), uc.arg(4));
-    http(uc, u, c, o);
 }
 
 fn res_audio(uc: &Emu, rid: u32) -> Vec<u8> {
@@ -225,11 +241,16 @@ fn res_audio(uc: &Emu, rid: u32) -> Vec<u8> {
     match d[0] {
         10 if d.len() >= 5 => {
             let n = u32::from_be_bytes([d[1], d[2], d[3], d[4]]) as usize;
-            d.get(5..(5 + n).min(d.len())).unwrap_or(&[]).to_vec()
+            d.get(5..n.saturating_add(5).min(d.len())).unwrap_or(&[]).to_vec()
         }
         2 => cbelib::unpack_entry(&d).unwrap_or_default(),
         _ => d.get(5..).unwrap_or(&[]).to_vec(),
     }
+}
+
+pub fn audio_play_package(uc: &mut Emu) {
+    let pkg = uc.arg(2);
+    with_package(uc, pkg, audio_play);
 }
 
 pub fn audio_play(uc: &mut Emu) {
@@ -253,7 +274,7 @@ pub fn audio_state(uc: &mut Emu) {
 
 pub fn audio_stop(uc: &mut Emu) {
     let a = &mut uc.get_data_mut().rt.audio;
-    if a.state == crate::audio::PLAYING {
+    if a.state != crate::audio::STOPPED {
         a.events.push("{\"op\":\"stop\"}".to_string());
     }
     a.state = crate::audio::STOPPED;

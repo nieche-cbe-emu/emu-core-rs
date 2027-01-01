@@ -16,7 +16,6 @@ pub struct Font {
     hbpr: usize,
     ascii: &'static [u8],
     hanzi: &'static [u8],
-    rows: HashMap<(bool, i32), Vec<Vec<u32>>>,
     mcache: HashMap<Vec<u8>, u32>,
 }
 
@@ -48,40 +47,15 @@ impl Font {
             hbpr,
             ascii,
             hanzi,
-            rows: HashMap::new(),
             mcache: HashMap::new(),
         })
     }
 
-    fn glyph_rows(&mut self, is_hanzi: bool, idx: i32) -> &Vec<Vec<u32>> {
-        let key = (is_hanzi, idx);
-        if !self.rows.contains_key(&key) {
-            let (w, h, bpr, buf) = if is_hanzi {
-                (self.hw, self.hh, self.hbpr, self.hanzi)
-            } else {
-                (self.aw, self.ah, self.abpr, self.ascii)
-            };
-            let base = idx.max(0) as usize * bpr * h as usize;
-            let mut out: Vec<Vec<u32>> = Vec::with_capacity(h as usize);
-            if idx >= 0 && base + bpr * h as usize <= buf.len() {
-                for y in 0..h as usize {
-                    let mut bits: u128 = 0;
-                    for k in 0..bpr {
-                        bits = (bits << 8) | buf[base + y * bpr + k] as u128;
-                    }
-                    let top = bpr * 8 - 1;
-                    out.push(
-                        (0..w)
-                            .filter(|x| bits & (1u128 << (top - *x as usize)) != 0)
-                            .collect(),
-                    );
-                }
-            } else {
-                out = vec![Vec::new(); h as usize];
-            }
-            self.rows.insert(key, out);
-        }
-        &self.rows[&key]
+    fn glyph(&self, is_hanzi: bool, idx: i32) -> (&'static [u8], usize) {
+        let (h, bpr, buf) = if is_hanzi { (self.hh, self.hbpr, self.hanzi) } else { (self.ah, self.abpr, self.ascii) };
+        let n = bpr * h as usize;
+        let at = idx.max(0) as usize * n;
+        (if idx < 0 { &[] } else { buf.get(at..at + n).unwrap_or(&[]) }, bpr)
     }
 
     pub fn iter_glyphs(&self, b: &[u8]) -> Vec<(bool, i32, u32)> {
@@ -126,7 +100,7 @@ pub fn draw(
     sw: u32,
     sh: u32,
     text: &[u8],
-    mut x: i32,
+    x: i32,
     y: i32,
     color: u16,
 ) {
@@ -137,53 +111,49 @@ pub fn draw(
     } else {
         color.to_be_bytes()
     };
-    let glyphs = {
-        let Some(f) = uc.get_data().rt.font_data.as_ref() else {
-            return;
-        };
-        f.iter_glyphs(text)
+    let Some(f) = uc.get_data().rt.font_data.as_ref() else {
+        return;
     };
+    let glyphs = f.iter_glyphs(text);
+
+    let (x, y, sw, sh, st) = (x as i64, y as i64, sw as i64, sh as i64, stride as i64);
+    let total: i64 = glyphs.iter().map(|g| g.2 as i64).sum();
+    let (x0, x1) = (x.max(0), (x + total).min(sw));
+    let (y0, y1) = (y.max(0), (y + f.hh.max(f.ah) as i64).min(sh));
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let n = ((y1 - y0 - 1) * st + x1 - x0) * 2;
+    let at = (buf as i64 + (y0 * st + x0) * 2) as u32;
+    if !(0..0x100_0000).contains(&n) {
+        return;
+    }
+    let Ok(mut px) = uc.mem_read_as_vec(at as u64, n as usize) else {
+        return;
+    };
+    let mut dirty = false;
+    let mut gx = x;
     for (is_h, idx, w) in glyphs {
-        if idx < 0 || x >= sw as i32 {
-            x += w as i32;
-            continue;
-        }
-        let rows = {
-            let f = uc.get_data_mut().rt.font_data.as_mut().unwrap();
-            f.glyph_rows(is_h, idx).clone()
-        };
-        for (dy, cols) in rows.iter().enumerate() {
-            if cols.is_empty() {
-                continue;
-            }
-            let yy = y + dy as i32;
-            if yy < 0 || yy >= sh as i32 {
-                continue;
-            }
-            let x0 = x.max(0);
-            let x1 = (x + w as i32).min(sw as i32);
-            if x1 <= x0 {
-                continue;
-            }
-            let off = buf + (yy as u32 * stride + x0 as u32) * 2;
-            let n = ((x1 - x0) * 2) as usize;
-            let Ok(mut line) = uc.mem_read_as_vec(off as u64, n) else {
-                continue;
-            };
-            let mut dirty = false;
-            for &cx in cols {
-                let px = x + cx as i32;
-                if px >= x0 && px < x1 {
-                    let k = ((px - x0) * 2) as usize;
-                    line[k] = col[0];
-                    line[k + 1] = col[1];
-                    dirty = true;
+        let w = w as i64;
+        let (bits, bpr) = f.glyph(is_h, idx);
+        if gx < x1 && gx + w > x0 && !bits.is_empty() {
+            for (dy, row) in bits.chunks_exact(bpr).enumerate() {
+                let yy = y + dy as i64;
+                if yy < y0 || yy >= y1 {
+                    continue;
+                }
+                for cx in (x0 - gx).max(0)..w.min(x1 - gx) {
+                    if row[cx as usize / 8] >> (7 - cx % 8) & 1 != 0 {
+                        let k = (((yy - y0) * st + gx + cx - x0) * 2) as usize;
+                        px[k..k + 2].copy_from_slice(&col);
+                        dirty = true;
+                    }
                 }
             }
-            if dirty {
-                uc.write(off, &line);
-            }
         }
-        x += w as i32;
+        gx += w;
+    }
+    if dirty {
+        uc.write(at, &px);
     }
 }

@@ -88,38 +88,31 @@ pub fn img_from_id_ex(uc: &mut Emu) {
 
 pub fn img_from_stream(uc: &mut Emu) {
     let (stream, out) = (uc.arg(0), uc.arg(1));
-    if out == 0 {
-        if let Some(&vt) = uc.get_data().rt.gfx.by_stream.get(&stream) {
-            uc.ret(vt);
-            return;
-        }
-    }
     let raw = uc.read_upto(stream, 0x80000);
     let Some(im) = cbelib::decode_image(&raw) else {
         uc.ret(0);
         return;
     };
     let vt = gfx::upload(uc, &im, out);
-    if vt != 0 {
-        uc.get_data_mut().rt.gfx.by_stream.insert(stream, vt);
-    }
     uc.ret(vt);
 }
 
 pub fn release_image(uc: &mut Emu) {
     let vt = uc.arg(0);
-    let screen = uc.get_data().rt.gfx.img;
-    if vt != 0 && vt != screen {
+    if vt != 0 && matches!(gfx::img_kind(uc, vt), 1 | 3 | 4) {
         let data = uc.r32(vt);
-
-        uc.get_data_mut().rt.gfx.by_stream.retain(|_, v| *v != vt);
-        if data != 0 {
-            uc.get_data_mut().rt.gfx.masks.remove(&data);
-            uc.get_data_mut().heap.free(data);
-        }
-        uc.w32(vt, 0);
+        uc.get_data_mut().heap.free(data);
+        let n = gfx::header_size(uc);
+        crate::api::fill(uc, vt, 0, n);
     }
     uc.ret(0);
+}
+
+pub fn destroy_image(uc: &mut Emu) {
+    let vt = uc.arg(0);
+    let had = vt != 0 && uc.r32(vt) != 0;
+    release_image(uc);
+    uc.ret(had as u32);
 }
 
 pub fn draw_img_ex(uc: &mut Emu) {
@@ -153,7 +146,7 @@ pub fn draw_img_alpha(uc: &mut Emu) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn clip_blit(uc: &mut Emu, img: u32, sx: i32, sy: i32, dx: i32, dy: i32, w: i32, h: i32, alpha: bool) {
+pub fn clip_blit(uc: &mut Emu, img: u32, sx: i32, sy: i32, dx: i32, dy: i32, w: i32, h: i32, alpha: bool) {
     if img == 0 || uc.r32(img) == 0 || w <= 0 || h <= 0 {
         return;
     }

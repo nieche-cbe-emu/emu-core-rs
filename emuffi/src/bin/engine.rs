@@ -140,8 +140,8 @@ fn main() {
     let vclock = args.iter().any(|a| a == "--vclock");
     let mut fps = fps0.clamp(1, 240);
     let mut running = true;
+    let mut next = Instant::now();
     while running {
-        let t0 = Instant::now();
 
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
@@ -192,8 +192,13 @@ fn main() {
             break;
         }
         let dt = Duration::from_secs_f64(1.0 / fps as f64);
-        if let Some(rest) = dt.checked_sub(t0.elapsed()) {
-            std::thread::sleep(rest);
+
+        next += dt;
+        let now = Instant::now();
+        match next.checked_duration_since(now) {
+            Some(rest) => std::thread::sleep(rest),
+            None if now - next > dt * 2 => next = now,
+            None => {}
         }
     }
 

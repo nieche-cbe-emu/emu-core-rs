@@ -30,7 +30,7 @@ fn rs16(uc: &Emu, a: u32) -> i32 {
     uc.r16(a) as i16 as i32
 }
 
-fn alloc(uc: &mut Emu, size: u32, tag: &str) -> u32 {
+fn alloc(uc: &mut Emu, size: u32, tag: &'static str) -> u32 {
     if size == 0 {
         return 0;
     }
@@ -39,6 +39,10 @@ fn alloc(uc: &mut Emu, size: u32, tag: &str) -> u32 {
         fill(uc, p, 0, size);
     }
     p
+}
+
+fn pool(uc: &mut Emu, size: u32) -> u32 {
+    crate::api::mem::gblock_alloc(uc, size)
 }
 
 pub fn set_clip(uc: &mut Emu) {
@@ -454,10 +458,13 @@ fn panel_tail(uc: &Emu) -> u32 {
 }
 
 fn init_panel(uc: &mut Emu, p: u32, xy: u32, wh: u32, ud_logic: u32, ud_paint: u32, n: u32) {
-    let table = if n != 0 { alloc(uc, 4 * n, "panel_dirty") } else { 0 };
+
+    let n = if n > 0x4000 { 0 } else { n };
+    let table = pool(uc, 4 * n);
     uc.w32(p + 12, table);
+    let n = if table != 0 { n } else { 0 };
     for i in 0..n {
-        let e = alloc(uc, 8, "panel_rect");
+        let e = pool(uc, 8);
         uc.w32(table + 4 * i, e);
     }
     uc.w32(p + 4, 0);
@@ -484,9 +491,16 @@ fn init_panel(uc: &mut Emu, p: u32, xy: u32, wh: u32, ud_logic: u32, ud_paint: u
     invalidate(uc, p, 4, p + 24);
 }
 
+const PANEL_MAX: u32 = 512;
+
 fn last_sibling(uc: &Emu, mut p: u32) -> u32 {
-    while uc.r32(p + 32) != 0 {
-        p = uc.r32(p + 32);
+
+    for _ in 0..PANEL_MAX {
+        let q = uc.r32(p + 32);
+        if q == 0 {
+            break;
+        }
+        p = q;
     }
     p
 }
@@ -517,8 +531,16 @@ fn add_dirty(uc: &mut Emu, p: u32, rect: u32) {
     }
 }
 
-fn invalidate(uc: &mut Emu, mut p: u32, kind: u32, rect: u32) {
+fn invalidate(uc: &mut Emu, p: u32, kind: u32, rect: u32) {
+    invalidate_in(uc, p, kind, rect, &mut PANEL_MAX.clone());
+}
+
+fn invalidate_in(uc: &mut Emu, mut p: u32, kind: u32, rect: u32, left: &mut u32) {
     loop {
+        if *left == 0 {
+            return;
+        }
+        *left -= 1;
         let (mut x, mut y, mut w, mut h) = (rs16(uc, rect), rs16(uc, rect + 2), rs16(uc, rect + 4), rs16(uc, rect + 6));
         if x + w < 0 || x > sw(uc) || y + h < 0 || y > sh(uc) {
             x = 0;
@@ -545,7 +567,7 @@ fn invalidate(uc: &mut Emu, mut p: u32, kind: u32, rect: u32) {
         add_dirty(uc, p, rect);
         let sib = uc.r32(p + 32);
         if sib != 0 {
-            invalidate(uc, sib, 2, rect);
+            invalidate_in(uc, sib, 2, rect, left);
         }
         p = uc.r32(p + 36);
         if p == 0 {
@@ -1012,12 +1034,20 @@ fn cell(uc: &mut Emu, img: u32, sx: i32, sy: i32, w: i32, h: i32, dx: i32, dy: i
     clipped_blit(uc, screen, img, s16(sx), s16(sy), s16(w), s16(h), s16(dx), s16(dy), false);
 }
 
+fn tiles(start: i32, size: i32, end: i32, limit: i32) -> impl Iterator<Item = (i32, i32)> {
+    let size = size.max(0);
+    let k = if start < 0 && size > 0 { -start / size } else { 0 };
+    let end = if size > 0 { end.min(limit) } else { i32::MIN };
+    (k..).map(move |i| (i, start + i * size)).take_while(move |t| t.1 < end)
+}
+
 pub fn draw_ui(uc: &mut Emu) {
     let img = uc.arg(0);
     let (x, y, w, h, n) = (a16(uc, 1), a16(uc, 2), a16(uc, 3), a16(uc, 4), a16(uc, 5));
     let (iw, ih) = gfx::img_wh(uc, img);
     let (cw, ch) = (s16(cdiv((iw & 0xFFFF) as i32, n)), s16(cdiv((ih & 0xFFFF) as i32, n)));
-    let (cols, rows) = (s16(cdiv(w + cw - 1, cw)), s16(cdiv(h + ch - 1, ch)));
+
+    let (cols, rows) = (s16(cdiv(w + cw - 1, cw)).min(512), s16(cdiv(h + ch - 1, ch)).min(512));
     let saved = saved_clip(uc);
     and_clip(uc, x, y, w, h);
     let k = s16(n - 2);
@@ -1063,14 +1093,10 @@ pub fn draw_ui_single_repeat(uc: &mut Emu) {
     let saved = saved_clip(uc);
     and_clip(uc, x, y, w, h);
     let (right, bottom) = (x + w, y + h);
-    let mut yy = y;
-    while ih > 0 && iw > 0 && bottom >= yy {
-        let mut xx = x;
-        while right >= xx {
+    for (_, yy) in tiles(y, ih, bottom + 1, sh(uc)) {
+        for (_, xx) in tiles(x, iw, right + 1, sw(uc)) {
             cell(uc, img, 0, 0, iw, ih, xx, yy);
-            xx = s16(xx + iw);
         }
-        yy = s16(yy + ih);
     }
     restore_clip(uc, saved);
     uc.ret(0);
@@ -1083,16 +1109,10 @@ pub fn draw_ui_four_x_repeat(uc: &mut Emu) {
     let (cw, ch) = (((iw & 0xFFFF) >> 1) as i32, s16(ih as i32));
     let saved = saved_clip(uc);
     and_clip(uc, x, y, w, h);
-    let (mut r, mut yy) = (0, y);
-    while ch > 0 && cw > 0 && yy < h {
-        let (mut c, mut xx) = (0, x);
-        while xx < w {
+    for (r, yy) in tiles(y, ch, h, sh(uc)) {
+        for (c, xx) in tiles(x, cw, w, sw(uc)) {
             cell(uc, img, if (c + r) & 1 != 0 { cw } else { 0 }, 0, cw, ch, xx, yy);
-            xx = s16(xx + cw);
-            c = s16(c + 1);
         }
-        yy = s16(yy + ch);
-        r = s16(r + 1);
     }
     restore_clip(uc, saved);
     uc.ret(0);
@@ -1154,7 +1174,6 @@ pub fn draw_number(uc: &mut Emu) {
 pub fn refres_screen(uc: &mut Emu) {
     let [x0, y0, x1, y1] = uc.get_data().rt.oldlib_clip;
     if x1 - 1 > x0 && y1 - 1 > y0 {
-        uc.get_data_mut().rt.frames += 1;
         uc.get_data_mut().rt.gfx.frames += 1;
     }
     uc.ret(0);
@@ -1260,11 +1279,11 @@ fn actor_load(uc: &mut Emu) {
     let res = call_host(uc, crate::api::dfpkg::df_res_by_name, &[name]);
     let buf = call_host(uc, crate::api::dfio::get_stream_data, &[res]);
     let mut pos = 0u32;
-    let head = alloc(uc, 20, "actor_head");
+    let head = pool(uc, 20);
     uc.w32(a + 12, head);
     let n = rint(uc, buf, &mut pos);
     let imgs = if n > 0 {
-        let p = alloc(uc, (2 * n) as u32, "actor_imgs");
+        let p = pool(uc, (2 * n) as u32);
         uc.w32(head, p);
         p
     } else {
@@ -1295,7 +1314,7 @@ fn actor_load_images(uc: &mut Emu, a: u32, lib: u32, buf: u32, mut pos: u32, hea
 fn actor_load_rest(uc: &mut Emu, lib: u32, buf: u32, mut pos: u32, head: u32) {
     let n = rint(uc, buf, &mut pos);
     if n > 0 {
-        let frames = alloc(uc, (10 * n) as u32, "actor_frames");
+        let frames = pool(uc, (10 * n) as u32);
         uc.w32(head + 4, frames);
         for i in 0..n as u32 {
             let f = frames + 10 * i;
@@ -1314,7 +1333,7 @@ fn actor_load_rest(uc: &mut Emu, lib: u32, buf: u32, mut pos: u32, head: u32) {
     let n = rint(uc, buf, &mut pos);
     w16(uc, head + 8, n);
     if n > 0 {
-        let acts = alloc(uc, (8 * n) as u32, "actor_acts");
+        let acts = pool(uc, (8 * n) as u32);
         uc.w32(head + 12, acts);
         for i in 0..n as u32 {
             let act = acts + 8 * i;
@@ -1323,7 +1342,7 @@ fn actor_load_rest(uc: &mut Emu, lib: u32, buf: u32, mut pos: u32, head: u32) {
             if nf <= 0 {
                 continue;
             }
-            let fl = alloc(uc, (8 * nf) as u32, "actor_act_frames");
+            let fl = pool(uc, (8 * nf) as u32);
             uc.w32(act + 4, fl);
             for j in 0..nf as u32 {
                 let fr = fl + 8 * j;
@@ -1334,7 +1353,7 @@ fn actor_load_rest(uc: &mut Emu, lib: u32, buf: u32, mut pos: u32, head: u32) {
                 if np <= 0 {
                     continue;
                 }
-                let parts = alloc(uc, (10 * np) as u32, "actor_parts");
+                let parts = pool(uc, (10 * np) as u32);
                 uc.w32(fr + 4, parts);
                 for k in 0..np as u32 {
                     for m in 0..5u32 {
@@ -1596,8 +1615,9 @@ fn map_load(uc: &mut Emu, m: u32, name: &str) {
         v
     };
     let lib = uc.r32(m + 0x24);
-    let nset = rint(&mut pos).max(0);
-    let ids = alloc(uc, 2 * nset as u32, "map_tilesets");
+
+    let nset = rint(&mut pos).clamp(0, 256);
+    let ids = pool(uc, 2 * nset as u32);
     uc.w32(m + 0x1c, ids);
     for i in 0..nset as u32 {
         let n = raw.get(pos).copied().unwrap_or(0) as usize;
@@ -1608,6 +1628,7 @@ fn map_load(uc: &mut Emu, m: u32, name: &str) {
             .map(|&c| c as char)
             .collect();
         pos += 1 + n;
+        crate::api::mem::gblock_reserve(uc, n as u32 + 1);
         let idx = pic_load_name(uc, lib, &s);
         w16(uc, ids + 2 * i, idx);
     }
@@ -1617,20 +1638,28 @@ fn map_load(uc: &mut Emu, m: u32, name: &str) {
     }
     let cols = if tw != 0 { cdiv(pw, tw) } else { 0 };
     let rows = if th != 0 { cdiv(ph, th) } else { 0 };
+    let (cols, rows) = if cols.max(0) as i64 * rows.max(0) as i64 > 1 << 20 || cols.max(rows) > 1 << 16 { (0, 0) } else { (cols, rows) };
     uc.w32(m + 0x10, cols as u32);
     uc.w32(m + 0x14, rows as u32);
 
-    let pad = alloc(uc, 4 * (rows.max(0) as u32 + 2), "map_pad_col") + 4;
-    let table = alloc(uc, 4 * (cols.max(0) as u32 + 2), "map_cols") + 4;
+    crate::api::mem::gblock_reserve(uc, 4 * cols.max(0) as u32);
+    let pad = crate::api::mem::side_alloc(uc, 4 * (rows.max(0) as u32 + 2), "map_pad_col") + 4;
+    let table = crate::api::mem::side_alloc(uc, 4 * (cols.max(0) as u32 + 2), "map_cols") + 4;
     uc.w32(table - 4, pad);
     uc.w32(table + 4 * cols.max(0) as u32, pad);
     uc.w32(m + 0x18, table);
     for c in 0..cols.max(0) as u32 {
-        let col = alloc(uc, 4 * rows.max(0) as u32, "map_cells");
+        let col = pool(uc, 4 * rows.max(0) as u32);
         uc.w32(table + 4 * c, col);
-        for r in 0..rows.max(0) as u32 {
-            let v = rint(&mut pos);
-            uc.w32(col + 4 * r, v as u32);
+        let le = uc.le();
+        let cells: Vec<u8> = (0..rows.max(0))
+            .flat_map(|_| {
+                let v = rint(&mut pos);
+                if le { v.to_le_bytes() } else { v.to_be_bytes() }
+            })
+            .collect();
+        if col != 0 {
+            uc.write(col, &cells);
         }
     }
 }
@@ -1797,9 +1826,9 @@ fn scene_load(uc: &mut Emu, sc: u32, name: &str, cb: u32) -> Co {
     w16(uc, sc + 6, h);
     let nm = rd(&mut pos).max(0);
     w16(uc, sc + 10, nm);
-    let rects = alloc(uc, 8 * nm as u32, "scene_rects");
+    let rects = pool(uc, 8 * nm as u32);
     uc.w32(sc + SC_RECTS, rects);
-    let maps = alloc(uc, MAP_STRIDE * nm as u32, "scene_maps");
+    let maps = pool(uc, MAP_STRIDE * nm as u32);
     uc.w32(sc + SC_MAPS, maps);
     if rs16(uc, sc + 12) == 1 {
         let rb = render_buffer_global(uc);
@@ -1808,6 +1837,7 @@ fn scene_load(uc: &mut Emu, sc: u32, name: &str, cb: u32) -> Co {
     let (pxy, pwh, lib) = (uc.r32(sc + 1600), uc.r32(sc + 1604), uc.r32(sc + SC_LIB));
     for i in 0..nm as u32 {
         let mn = rs(&mut pos);
+        crate::api::mem::gblock_reserve(uc, mn.len() as u32 + 1);
         let m = maps + MAP_STRIDE * i;
         map_init(uc, m, pxy, pwh, lib, &mn, 0);
         let t = runtime::method(uc, "DF_Map+0x7c", map_clip_dx);
@@ -1825,7 +1855,7 @@ fn scene_load(uc: &mut Emu, sc: u32, name: &str, cb: u32) -> Co {
     }
     let mut tpls: Vec<String> = Vec::new();
     let mut acts: Vec<[i32; 4]> = Vec::new();
-    let mut inits: Vec<u32> = Vec::new();
+    let mut scripts: Vec<(String, [i32; 5])> = Vec::new();
     if sce2 {
         let na = rd(&mut pos);
         if na > 0 {
@@ -1844,42 +1874,62 @@ fn scene_load(uc: &mut Emu, sc: u32, name: &str, cb: u32) -> Co {
             }
         }
         let ns = rd(&mut pos).max(0);
-        w16(uc, sc + 1556, ns);
-        if ns > 0 {
-            let tab = alloc(uc, 20 * ns as u32, "scene_scripts");
-            uc.w32(sc + 1560, tab);
-            for i in 0..ns as u32 {
-                let script = rs(&mut pos);
-                let e = tab + 20 * i;
-                let ty = rd(&mut pos);
-                w16(uc, e + 8, ty);
-                let sw = rd(&mut pos);
-                w16(uc, e + 4, sw);
-                let sh = rd(&mut pos);
-                w16(uc, e + 6, sh);
-                let sx = rd(&mut pos);
-                w16(uc, e, sx);
-                let sy = rd(&mut pos);
-                w16(uc, e + 2, sy);
-                let th = crate::api::xs::load_named(uc, &script, 0);
-                uc.w32(e + 12, th.unwrap_or(0));
-                uc.write(e + 16, &[th.is_some() as u8]);
-                inits.extend(th);
-            }
+        for _ in 0..ns {
+            let script = rs(&mut pos);
+            scripts.push((script, std::array::from_fn(|_| rd(&mut pos))));
         }
     }
     let ppos = alloc(uc, 4, "scene_pos");
     uc.w32(ppos, pos);
-    let done: crate::api::xs::Fin = Box::new(move |uc| scene_init_scripts(uc, inits, buf, ppos, cb));
+    let done: crate::api::xs::Fin = Box::new(move |uc| {
+
+        let tab = if scripts.is_empty() { 0 } else { pool(uc, 20 * scripts.len() as u32) };
+        if tab != 0 {
+            uc.w32(sc + 1560, tab);
+        }
+
+        w16(uc, sc + 1556, if tab != 0 { scripts.len() as i32 } else { 0 });
+        scene_load_scripts(uc, tab, scripts.into_iter(), 0, Box::new(move |uc| scene_rest(uc, buf, ppos, cb)))
+    });
     scene_load_templates(uc, sc, tpls, acts, 0, done)
 }
 
-fn scene_init_scripts(uc: &mut Emu, mut ths: Vec<u32>, buf: u32, ppos: u32, cb: u32) -> Co {
-    if ths.is_empty() {
-        return if cb != 0 { Co::Call(cb, vec![buf, ppos], Box::new(|_, _| Co::Done(0))) } else { Co::Done(0) };
+fn scene_load_scripts(
+    uc: &mut Emu,
+    tab: u32,
+    mut scripts: std::vec::IntoIter<(String, [i32; 5])>,
+    mut i: u32,
+    fin: crate::api::xs::Fin,
+) -> Co {
+
+    while let Some((name, v)) = scripts.next() {
+        if tab == 0 {
+            break;
+        }
+        crate::api::mem::gblock_reserve(uc, name.len() as u32 + 1);
+        let th = crate::api::xs::load_named(uc, &name, 0);
+        let e = tab + 20 * i;
+        i += 1;
+        for (off, v) in [8, 4, 6, 0, 2].into_iter().zip(v) {
+            w16(uc, e + off, v);
+        }
+        uc.w32(e + 12, th.unwrap_or(0));
+        uc.write(e + 16, &[th.is_some() as u8]);
+        if let Some(t) = th {
+            return crate::api::xs::call_co(uc, t, b"Init", Box::new(move |uc| scene_load_scripts(uc, tab, scripts, i, fin)));
+        }
     }
-    let t = ths.remove(0);
-    crate::api::xs::call_co(uc, t, b"Init", Box::new(move |uc| scene_init_scripts(uc, ths, buf, ppos, cb)))
+    fin(uc)
+}
+
+fn scene_rest(uc: &mut Emu, buf: u32, ppos: u32, cb: u32) -> Co {
+    let free = move |uc: &mut Emu| {
+        let h = &mut uc.get_data_mut().heap;
+        h.free(buf);
+        h.free(ppos);
+        Co::Done(0)
+    };
+    if cb != 0 { Co::Call(cb, vec![buf, ppos], Box::new(move |uc, _| free(uc))) } else { free(uc) }
 }
 
 fn scene_load_templates(uc: &mut Emu, sc: u32, tpls: Vec<String>, acts: Vec<[i32; 4]>, j: usize, done: crate::api::xs::Fin) -> Co {
@@ -1889,15 +1939,19 @@ fn scene_load_templates(uc: &mut Emu, sc: u32, tpls: Vec<String>, acts: Vec<[i32
         let id = crate::api::dfpkg::res_id_of_name(uc, &tpls[j]).map(|i| i as i32).unwrap_or(-1);
         w16(uc, sc + 20 + 2 * j as u32, id);
         w16(uc, sc + 14, j as i32 + 1);
-        let name = alloc(uc, tpls[j].len() as u32 + 1, "scene_tpl_name");
+        let name = pool(uc, tpls[j].len() as u32 + 1);
         let bytes: Vec<u8> = tpls[j].chars().map(|c| c as u8).chain(std::iter::once(0)).collect();
         uc.write(name, &bytes);
         let f = uc.r32(a + 16);
         let lib = uc.r32(sc + SC_LIB);
-        return Co::Call(f, vec![a, lib, name], Box::new(move |uc, _| scene_load_templates(uc, sc, tpls, acts, j + 1, done)));
+        return Co::Call(
+            f,
+            vec![a, lib, name],
+            Box::new(move |uc, _| scene_load_templates(uc, sc, tpls, acts, j + 1, done)),
+        );
     }
     for (k, ac) in acts.iter().enumerate() {
-        let a = alloc(uc, 44, "scene_actor");
+        let a = pool(uc, 44);
         call_host(uc, init_df_actor, &[a, ac[1] as u32, ac[2] as u32]);
         uc.w32(sc + SC_ACTORS + 4 * k as u32, a);
         let t = (ac[0].max(0) as u32).min(18);
@@ -2005,7 +2059,7 @@ fn scene_add_actor_done(uc: &mut Emu, sc: u32, t: u32, x: u32, y: u32) -> Co {
     if n >= 100 {
         return Co::Done(0);
     }
-    let a = alloc(uc, 44, "scene_actor");
+    let a = pool(uc, 44);
     call_host(uc, init_df_actor, &[a, x, y]);
     uc.w32(sc + SC_ACTORS + 4 * n as u32, a);
     let head = uc.r32(sc + 60 + 44 * t + 12);
@@ -2496,4 +2550,20 @@ fn listener_rects(uc: &mut Emu, mem: u32, tab: u32, left: u32) -> Co {
             listener_rects(uc, mem, tab, i)
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tiles;
+
+    #[test]
+    fn tiles_only_cover_the_screen() {
+        assert_eq!(tiles(0, 10, 25, 240).collect::<Vec<_>>(), [(0, 0), (1, 10), (2, 20)]);
+        assert_eq!(tiles(-25, 10, 5, 240).collect::<Vec<_>>(), [(2, -5)]);
+        assert_eq!(tiles(0, 0, 100, 240).count(), 0);
+        assert_eq!(tiles(0, -3, 100, 240).count(), 0);
+
+        assert_eq!(tiles(32000, 100, 65000, 240).count(), 0);
+        assert_eq!(tiles(-32768, 1, 65000, 240).count(), 240 + 0);
+    }
 }

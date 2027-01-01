@@ -14,6 +14,7 @@ pub mod dfpkg;
 pub mod gfx_api;
 pub mod mem;
 pub mod misc;
+pub mod net;
 pub mod misc2;
 pub mod misc3;
 pub mod misc4;
@@ -25,6 +26,7 @@ pub mod text;
 pub mod input;
 pub mod sysmisc;
 pub mod std_c;
+pub mod widgets;
 pub mod xs;
 
 pub const MEM_T: &str = "VmMemoryManagerTag";
@@ -43,6 +45,10 @@ pub const GLCD_T: &str = "VmGameLcdManagerTag";
 pub const CTRL_T: &str = "VmCtrlManagerTag";
 pub const XS_T: &str = "VmDFScriptManagerTag";
 pub const AUD_T: &str = "VmAudioManagerTag";
+
+pub const SENSOR_T: &str = "VmGSensorManagerrTag";
+pub const NET_T: &str = "VmNetManagerTag";
+pub const WPAY_T: &str = "VmDLWPayManagerTag";
 
 pub struct Entry {
     pub tag: Option<&'static str>,
@@ -75,7 +81,6 @@ pub static ENTRIES: &[Entry] = &[
     e!(MEM_T, "RemallocBigMen", mem::remalloc_big),
     e!(MEM_T, "mF_GetGMemoryBlockPtr", mem::get_gblock),
     e!(MEM_T, "mF_MallocGmemoryBlock", mem::gblock_malloc),
-    e!(MEM_T, "MB_Malloc", mem::gblock_malloc),
     e!(MEM_T, "dF_InitMemory", mem::noop),
     e!(MEM_T, "dF_InitMemoryEx", mem::noop),
     e!(MEM_T, "mF_InitMemoryBlock", sysmisc::init_memory_block),
@@ -83,8 +88,9 @@ pub static ENTRIES: &[Entry] = &[
     e!(MEM_T, "dF_ReleaseMemory", mem::noop),
     e!(MEM_T, "mF_ReleaseGmemoryBlock", mem::release_gblock),
     e!(MEM_T, "mF_resetGmemoryBlock", mem::reset_gblock),
-    e!(MEM_T, "mF_MemoryBlock_Reset", mem::noop),
-    e!(MEM_T, "mF_MemoryBlock_Release", mem::noop),
+    e!(MEM_T, "mF_MemoryBlock_Malloc", sysmisc::mb_malloc),
+    e!(MEM_T, "mF_MemoryBlock_Reset", sysmisc::mb_reset),
+    e!(MEM_T, "mF_MemoryBlock_Release", sysmisc::mb_release),
     e!(MEM_T, "dF_Memory_gc", mem::noop),
 
     e!(LCD_T, "VMDrawImageWithClipEx", gfx_api::draw_img_clip_ex),
@@ -98,7 +104,20 @@ pub static ENTRIES: &[Entry] = &[
 
     e!(SCR_T, "vmAddScreen", screen::add_screen),
     e!(SCR_T, "vmAddScreenEx", screen::add_screen_ex),
+    e!(SENSOR_T, "vmGsensorInit", screen::zero),
+    e!(SENSOR_T, "vmGsensorStop", screen::zero),
+    e!(SENSOR_T, "vmGsensorStartTile", screen::zero),
+    e!(SENSOR_T, "vmGsensorStartShake", screen::zero),
+    e!(SENSOR_T, "vmGsensorStartTurn", screen::zero),
+    e!(SENSOR_T, "vmGsensorStartSwing", screen::zero),
+    e!(SENSOR_T, "vmGsensorPowerOff", screen::zero),
+    e!(SENSOR_T, "vmGSenserIsSupportInCb", screen::zero),
+    e!(SENSOR_T, "vmGsensorGetDevInfo", screen::zero),
+    e!(SENSOR_T, "vmGsensorRegistMotionChange", screen::zero),
+    e!(SENSOR_T, "vmGsensorRegistNotifyChange", screen::zero),
+    e!(SENSOR_T, "vmGsensorGetLastMotionInfo", screen::zero),
     e!(SCR_T, "vmScreenLoadResource", screen::screen_load_res),
+    e!(SCR_T, "vmScreenLoadResourceEx", screen::screen_load_res_ex),
     e!(GAME_T, "GAME_isKeyDown", screen::is_key_down),
     e!(GAME_T, "GAME_isKeyHold", screen::is_key_hold),
     e!(GAME_T, "Get_CurKeyDownState", screen::cur_key_state),
@@ -115,6 +134,9 @@ pub static ENTRIES: &[Entry] = &[
     e!(BILL_T, "BILLING_Pay3", sysmisc::billing_pay),
     e!(BILL_T, "BILLING_PayForCBB", sysmisc::billing_pay_cbb),
     e!(BILL_T, "BILLING_PayForCBB3", sysmisc::billing_pay_cbb),
+    e!(BILL_T, "BILLING_Pay3InMM", sysmisc::billing_pay),
+    e!(BILL_T, "BILLING_PayForCBB3InMM", sysmisc::billing_pay_cbb),
+    e!(BILL_T, "BILLING_GetFMMPayTip", sysmisc::billing_pay_tip),
     e!(BILL_T, "BILLING_PayForPwd", sysmisc::billing_pay_pwd),
     e!(BILL_T, "BILLING_IsRegisterBillingInfo", sysmisc::billing_is_registered),
     e!(BILL_T, "BILLING_RegisterBillingInfo", sysmisc::billing_register_info),
@@ -132,6 +154,7 @@ pub static ENTRIES: &[Entry] = &[
     e!(BILL_T, "BILLING_IsNeedPay", misc::zero),
     e!(BILL_T, "CDownIsMonthApp", misc::zero),
     e!(BILL_T, "BIllING_OpenBillingPromptWin", misc::zero),
+    e!(UTIL_T, "Game_OpenBillingPromptWin", misc::zero),
     e!(BILL_T, "BILLING_GetBillSmsAddr", misc::zero),
     e!(BILL_T, "BILLING_GetBillSmsSuf", misc::zero),
     e!(BILL_T, "BILLING_GetPayTipContent", misc::zero),
@@ -147,7 +170,7 @@ pub static ENTRIES: &[Entry] = &[
     e!(GAME_T, "BILLING_GetRemainDay", sysmisc::billing_remain_day),
     e!(SYS_T, "GetCoolBarKernelCurrentVersion", sysmisc::kernel_ver),
     e!(SYS_T, "VMGetOperator", sysmisc::zero),
-    e!(SYS_T, "vMGetKeyNum", sysmisc::zero),
+    e!(SYS_T, "vMGetKeyNum", misc3::key_num),
     e!(SYS_T, "VmGetScreenWidth", sysmisc::screen_w),
     e!(SYS_T, "VmGetScreenHeight", sysmisc::screen_h),
     e!(GAME_T, "GetScreenWidth", sysmisc::screen_w),
@@ -156,7 +179,7 @@ pub static ENTRIES: &[Entry] = &[
     e!(LCD_T, "VMGetCurrMainScreenImage", sysmisc::main_screen_image),
     e!(GAME_T, "initMemoryBlock", sysmisc::init_memory_block),
     e!(GAME_T, "initDreamFactoryEngine", sysmisc::zero),
-    e!(GAME_T, "SCREEN_ChangeScreen", sysmisc::screen_change),
+    e!(GAME_T, "SCREEN_ChangeScreen", screen::change_sub),
     e!(GAME_T, "DF_SetDataPackage", sysmisc::df_set_pkg),
 
     e!(GAME_T, "XS_Init", xs::init),
@@ -260,8 +283,9 @@ pub static ENTRIES: &[Entry] = &[
     e!(LCD_T, "vMShowStringClip", text::draw_string_clip),
 
     e!(LCD_T, "VMIsBacklightOn", misc::one),
-    e!(LCD_T, "VMGetCurrFontType", misc::one),
+    e!(LCD_T, "VMGetCurrFontType", misc3::get_font_type),
     e!(LCD_T, "VmGetIsNeedRefreshLcd", misc::one),
+
     e!(SYS_T, "vMGetGameWinState", misc::zero),
     e!(STD_T, "memcmp", misc::memcmp),
     e!(GAME_T, "memcmp", misc::memcmp),
@@ -275,7 +299,7 @@ pub static ENTRIES: &[Entry] = &[
     e!(UTIL_T, "Sqrt", misc::sqrt),
     e!(LCD_T, "vMSetFontSize", misc::zero),
     e!(LCD_T, "vMResetFontSize", misc::zero),
-    e!(LCD_T, "VMSetCurrFontType", misc::zero),
+    e!(LCD_T, "VMSetCurrFontType", misc3::set_font_type),
     e!(LCD_T, "VmAllowBackLight", misc::zero),
     e!(LCD_T, "VMCtrlBacklight", misc::zero),
     e!(LCD_T, "VmSetIsNeedRefreshLcd", misc::zero),
@@ -291,10 +315,10 @@ pub static ENTRIES: &[Entry] = &[
     e!(LCD_T, "VMDrawImageClipAndAlpha", gfx_api::draw_img_clip_alpha),
     e!(GAME_T, "DF_ReadString", dfio::read_string),
     e!(UTIL_T, "DF_ReadString", dfio::read_string),
-    e!(GAME_T, "DF_ReadStringEx", dfio::read_string),
-    e!(UTIL_T, "DF_ReadStringEx", dfio::read_string),
-    e!(GAME_T, "DF_File_ReadString", dfio::read_string),
-    e!(UTIL_T, "DF_File_ReadString", dfio::read_string),
+    e!(GAME_T, "DF_ReadStringEx", dfio::read_string_ex),
+    e!(UTIL_T, "DF_ReadStringEx", dfio::read_string_ex),
+    e!(GAME_T, "DF_File_ReadString", dfio::file_read_string),
+    e!(UTIL_T, "DF_File_ReadString", dfio::file_read_string),
     e!(GAME_T, "DF_ReadString2", dfio::read_string2),
     e!(UTIL_T, "DF_ReadString2", dfio::read_string2),
     e!(GAME_T, "DF_File_ReadShort", dfio::file_read_short),
@@ -305,7 +329,7 @@ pub static ENTRIES: &[Entry] = &[
     e!(UTIL_T, "DF_File_ReadToBuffer", dfio::file_read_to_buffer),
     e!(GAME_T, "GetStreamDataFormRes", dfio::get_stream_data),
     e!(GLCD_T, "GetStreamDataFormRes", dfio::get_stream_data),
-    e!(GLCD_T, "CreateImage", gfx_api::img_from_stream),
+    e!(GLCD_T, "CreateImage", gfx_api::img_from_res),
     e!(GAME_T, "IMG_CreateImageFormRes", gfx_api::img_from_res),
     e!(GAME_T, "SetClip", oldlib::set_clip),
     e!(GAME_T, "GetClip", oldlib::get_clip),
@@ -386,8 +410,13 @@ pub static ENTRIES: &[Entry] = &[
     e!(LCD_T, "VMGetImageHeight", misc2::image_height),
     e!(LCD_T, "VMDrawRectEx", misc2::draw_rect_ex),
     e!(LCD_T, "VMDrawLineEx", misc2::draw_line_ex),
+    e!(LCD_T, "VMDrawLine", misc2::draw_line),
     e!(LCD_T, "vMFillRectWithImage", misc2::fill_rect_with_image),
-    e!(LCD_T, "vMFillRectWithImageEx", misc2::fill_rect_with_image),
+    e!(LCD_T, "vMFillRectWithImageEx", misc2::fill_rect_with_image_ex),
+    e!(CTRL_T, "InitCoolbarListBox", widgets::list_init),
+    e!(CTRL_T, "InitCoolbarListBoxEx", widgets::list_init_ex),
+    e!(CTRL_T, "CbPopBox_Init", widgets::pop_init),
+    e!(CTRL_T, "CbPopBox_InitEx", widgets::pop_init_ex),
     e!(CTRL_T, "vmInputText", input::input_text),
     e!(CTRL_T, "vmInputPassword", input::input_password),
     e!(CTRL_T, "vmInputClose", mem::noop),
@@ -414,7 +443,7 @@ pub static ENTRIES: &[Entry] = &[
     e!(IO_T, "Vm_file_getBookDir", pubui::book_dir),
     e!(UCS_T, "VmutStrncpyUcs2", pubui::ucs2_strncpy),
     e!(MEM_T, "DF_Memory_AttachPointer", mem::noop),
-    e!(SCR_T, "vmScreenLogic", misc4::screen_logic),
+    e!(SCR_T, "vmScreenLogic", screen::screen_logic),
     e!(GAME_T, "initDFMapVScollBuffer", oldlib::init_df_map_vscroll_buffer),
     e!(DFE_T, "initDFMapVScollBuffer", oldlib::init_df_map_vscroll_buffer),
     e!(GLCD_T, "getTextLine", oldlib::get_text_line),
@@ -456,7 +485,10 @@ pub static ENTRIES: &[Entry] = &[
     e!(IO_T, "Vm_file_exist", fileio::file_exist),
     e!(IO_T, "Vm_file_direxist", fileio::file_exist),
     e!(IO_T, "Vm_file_mkdir", fileio::file_mkdir),
-    e!(IO_T, "Vm_file_rmdir", fileio::file_mkdir),
+    e!(IO_T, "Vm_file_rmdir", fileio::file_rmdir),
+    e!(IO_T, "Vm_file_rename", fileio::file_rename),
+    e!(IO_T, "Vm_file_truncate", fileio::file_truncate),
+    e!(IO_T, "Vm_GetFilenameFromPath", fileio::filename_from_path),
     e!(IO_T, "Vm_get_sdcardStatus", fileio::sdcard),
     e!(IO_T, "Vm_get_sdcardStatusEx", fileio::sdcard),
     e!(SYS_T, "GetCoolbarDirPath", fileio::coolbar_dir),
@@ -466,29 +498,31 @@ pub static ENTRIES: &[Entry] = &[
     e!(IO_T, "Vm_find_next", fileio::find_next),
     e!(IO_T, "Vm_find_close", fileio::find_close),
     e!(IO_T, "Vm_file_delete", fileio::file_delete),
-    e!(STD_T, "strcmp", fileio::strcmp),
-    e!(GAME_T, "strcmp", fileio::strcmp),
+    e!(STD_T, "strcmp", std_c::strcmp),
+    e!(GAME_T, "strcmp", std_c::strcmp),
     e!(TIME_T, "VMSysSleep", fileio::sys_sleep),
-    e!(SCR_T, "vmDeleteScreen", fileio::delete_screen),
-    e!(LCD_T, "VMDestoryImage", gfx_api::release_image),
+    e!(SCR_T, "vmDeleteScreen", screen::delete_screen),
+    e!(LCD_T, "VMDestoryImage", gfx_api::destroy_image),
     e!(LCD_T, "VMDrawRect", misc2::draw_rect),
     e!(TIME_T, "VMStartTimer", misc3::start_timer),
     e!(TIME_T, "VMStopTimer", misc3::stop_timer),
-    e!(SCR_T, "vmIsScreenFocus", misc3::is_focus),
+    e!(SCR_T, "vmIsScreenFocus", screen::is_focus),
     e!(SYS_T, "VMGetIMEI", misc3::get_imei),
     e!(SYS_T, "vMGetIMEI", misc3::get_imei),
     e!(SYS_T, "vmDlGetCurrAppId", misc3::cur_appid),
     e!(SYS_T, "VMGetPrjVersion", misc3::prj_version),
     e!(SYS_T, "VmSetFPS", misc3::set_fps),
-    e!(SYS_T, "VmGetPrjCustom", misc::zero),
+    e!(SYS_T, "VmGetPrjCustom", misc3::get_prj_custom),
     e!(SYS_T, "VmGetOperatorMCC", misc::zero),
     e!(SYS_T, "VmGetOperatorMNC", misc::zero),
-    e!(LCD_T, "vmResGetTxtWithDataPackage", misc3::res_get_txt),
-    e!(LCD_T, "VmResGetDefTxt", misc3::res_get_txt),
-    e!(LCD_T, "vmResGetTxtForGame", misc3::res_get_txt),
+    e!(LCD_T, "vmResGetTxtWithDataPackage", misc3::res_package_txt),
+    e!(LCD_T, "VmResGetDefTxt", misc3::res_def_txt),
+    e!(LCD_T, "vmResGetTxtForGame", misc3::res_game_txt),
     e!(LCD_T, "VMCreateImage", misc3::create_image),
     e!(LCD_T, "VMCreateImageFromInRes", misc3::create_image),
     e!("VmDlResourceManagerTag", "vmGetDataPackage", misc3::get_data_package),
+    e!("VmDlResourceManagerTag", "vmResGetTxtWithDataPackage", misc3::res_package_txt),
+    e!("VmDlResourceManagerTag", "vmResGetDefTxt", misc3::res_def_txt),
     e!(AUD_T, "vMAduioGetState", misc3::audio_state),
     e!(AUD_T, "vMAudioStop", misc3::audio_stop),
 
@@ -498,35 +532,39 @@ pub static ENTRIES: &[Entry] = &[
     e!(AUD_T, "CB_AUD_StopPlayEx", misc3::audio_stop),
     e!(IO_T, "Vm_get_freespace", misc3::free_space),
     e!(IO_T, "Vm_get_freespace_ex", misc3::free_space),
-    e!(SYS_T, "VmIsInnerApp", misc::zero),
-    e!(SYS_T, "VmGetPlatformType", misc::zero),
+    e!(SYS_T, "VmIsInnerApp", misc3::is_inner_app),
+    e!(SYS_T, "VmGetInnerAppVer", misc3::inner_app_ver),
+    e!(WPAY_T, "vmGetIMEI", misc3::get_imei),
+    e!(SYS_T, "VmGetPlatformType", misc3::platform_type),
     e!(SYS_T, "VMGetPrjName", misc3::get_prj),
     e!(SYS_T, "VmGetSmsCenterNum", misc3::get_smsc),
-    e!(SYS_T, "cDownGetCompanyEx", misc3::write_empty),
+    e!(SYS_T, "cDownGetCompanyEx", misc3::company_ex),
     e!(SYS_T, "CDownGetServicePhone", misc3::write_empty),
     e!(SYS_T, "CDownGetCompany", misc3::write_empty),
     e!(SYS_T, "vMAudioIsSupportInCb", misc3::audio_supported),
-    e!(SYS_T, "VMGetOperator", misc::zero),
-    e!(STD_T, "vMstrnicmp", misc3::strnicmp),
-    e!(UTIL_T, "Game_strnicmp", misc3::strnicmp),
-    e!(MEM_T, "mF_MemoryBlock_Malloc", misc3::block_malloc),
-    e!(GAME_T, "SCREEN_NotifyLoadResource", misc3::screen_notify_loadres),
+    e!(STD_T, "vMstrnicmp", std_c::strnicmp),
+    e!(UTIL_T, "Game_strnicmp", std_c::strnicmp),
+    e!(UTIL_T, "Game_stricmp", std_c::stricmp),
+    e!(GAME_T, "SCREEN_NotifyLoadResource", screen::notify_load_res),
     e!(BILL_T, "BILLING_GetCdownOption5", misc::zero),
-    e!("VmNetManagerTag", "CloseChannel", misc::one),
-    e!("VmNetManagerTag", "CancelHttpConnect", misc::one),
-    e!("VmNetManagerTag", "SetDeactiveFlag", misc::zero),
-    e!("VmNetManagerTag", "GetHttpData", misc3::get_http),
-    e!("VmNetManagerTag", "PostHttpData", misc3::post_http),
-    e!("VmNetManagerTag", "GetHttpDataEx", misc3::get_http),
-    e!("VmNetManagerTag", "OpenChannel", misc4::open_channel),
-    e!("VmNetManagerTag", "OpenChannel2", misc4::open_channel),
-    e!("VmNetManagerTag", "OpenQQChannel", misc4::open_channel),
-    e!("VmNetManagerTag", "CloseChannel", misc4::close_channel),
-    e!("VmNetManagerTag", "CancelHttpConnect", misc4::close_channel),
-    e!("VmNetManagerTag", "SetDeactiveFlag", misc4::zero),
-    e!("VmNetManagerTag", "VMGetLinkSetNum", misc4::zero),
-    e!("VmNetManagerTag", "VMGetWapIndex", misc4::zero),
-    e!("VmNetManagerTag", "VMGetNetIndex", misc4::zero),
+    e!(NET_T, "CloseChannel", net::cancel),
+    e!(NET_T, "CancelHttpConnect", net::cancel),
+    e!(NET_T, "SendData", net::send),
+    e!(NET_T, "SetDeactiveFlag", misc::zero),
+    e!(NET_T, "GetDeactiveFlag", misc::zero),
+    e!(NET_T, "GetHttpData", net::get_http),
+    e!(NET_T, "GetHttpDataEx", net::get_http),
+    e!(NET_T, "GetHttpMassData", net::get_http),
+    e!(NET_T, "PostHttpData", net::post_http),
+    e!(NET_T, "PostHttpDataEx", net::post_http),
+    e!(NET_T, "PostHttpMassData", net::post_http),
+    e!(NET_T, "OpenChannel", net::open_channel),
+    e!(NET_T, "OpenChannelEx", net::open_channel),
+    e!(NET_T, "OpenQQChannel", net::open_channel),
+    e!(NET_T, "OpenChannel2", net::open_channel2),
+    e!(NET_T, "VMGetLinkSetNum", misc4::zero),
+    e!(NET_T, "VMGetWapIndex", misc4::zero),
+    e!(NET_T, "VMGetNetIndex", misc4::zero),
     e!("VmImManagerTag", "reserver_func01", aps::im_sms),
     e!("VmImManagerTag", "reserver_func02", misc4::zero),
     e!("VmImManagerTag", "reserver_func03", aps::im_nv_read),
@@ -545,7 +583,7 @@ pub static ENTRIES: &[Entry] = &[
     e!(LCD_T, "IMG_InitDataPage", misc::zero),
     e!(LCD_T, "IMG_InitDataPageEx", misc::zero),
     e!(LCD_T, "IMG_InitInnerDataPageEx", misc::zero),
-    e!(LCD_T, "IMG_InitDataPageTxt", misc::zero),
+    e!(LCD_T, "IMG_InitDataPageTxt", text::init_page_txt),
     e!(LCD_T, "IMG_ReleaseDataPage", misc::zero),
     e!(LCD_T, "vMImageDecoderRegImageCodecHandler", misc::zero),
 
@@ -609,12 +647,13 @@ pub static ENTRIES: &[Entry] = &[
     e!(GAME_T, "DF_String_Equal", misc4::df_string_equal),
     e!(GAME_T, "SCREEN_IsKeyDown", screen::is_key_down),
     e!(GAME_T, "SCREEN_IsKeyHold", screen::is_key_hold),
-    e!(GAME_T, "SCREEN_IsKeyUp", misc4::is_key_up),
+    e!(GAME_T, "SCREEN_IsKeyUp", screen::is_key_up),
     e!(GAME_T, "DF_GetDataPackage", misc4::df_get_data_package),
-    e!(SCR_T, "vmChangeScreen", misc4::change_screen),
-    e!(SCR_T, "vmChangeScreenEx", misc4::change_screen_ex),
-    e!(SCR_T, "vmSCREEN_ChangeScreen", misc4::change_screen_ex),
-    e!(SCR_T, "vmIsBottomScreen", misc4::is_bottom_screen),
+    e!(SCR_T, "vmChangeScreen", screen::change_screen),
+    e!(SCR_T, "vmChangeScreenEx", screen::change_screen_ex),
+    e!(SCR_T, "vmSCREEN_ChangeScreen", screen::change_sub),
+    e!(SCR_T, "vmSCREEN_NotifyLoadResource", screen::notify_load_res),
+    e!(SCR_T, "vmIsBottomScreen", screen::is_bottom),
     e!(LCD_T, "VMGetLCDBuffer", misc4::get_lcd_buffer),
     e!(LCD_T, "vMDrawUcs2StringBorder", fileio::draw_ucs2),
     e!(LCD_T, "vMDrawUcs2StringEx", text::draw_ucs2_string_ex),
@@ -624,14 +663,30 @@ pub static ENTRIES: &[Entry] = &[
     e!(LCD_T, "vMDrawUcs2StringClipAlignBorder", text::draw_ucs2_string_clip_align),
     e!(LCD_T, "vMDrawUcs2StringRect", text::draw_ucs2_string_rect),
     e!(LCD_T, "vMDrawUcs2StringRectEx", text::draw_ucs2_string_rect),
-    e!(STD_T, "strncmp", misc4::strncmp),
-    e!(STD_T, "vMstricmp", misc4::stricmp),
-    e!(UCS_T, "vmutStrcmpUcs2", misc4::ucs2_strcmp),
-    e!(UCS_T, "VmutStrcmpUcs2", misc4::ucs2_strcmp),
+    e!(STD_T, "strncmp", std_c::strncmp),
+    e!(STD_T, "vMstricmp", std_c::stricmp),
+    e!(STD_T, "atof", std_c::atof),
+    e!(UCS_T, "vmutStrcmpUcs2", fileio::ucs2_strcmp),
+    e!(UCS_T, "VmutStrcmpUcs2", fileio::ucs2_strcmp),
+    e!(UCS_T, "VmutStricmpUcs2", fileio::ucs2_stricmp),
+    e!(UCS_T, "VmutExpandStrncpy", fileio::expand_strncpy),
+
+    e!(SYS_T, "vMIsSupportTP", misc::one),
+    e!(SYS_T, "GetVerByAppID", sysmisc::app_version),
+
+    e!(SYS_T, "CDownGetData", misc::zero),
+    e!(SYS_T, "VmSysStartVibration", misc::zero),
+    e!(SYS_T, "VmSysStopVibration", misc::zero),
+    e!(UTIL_T, "DF_DataPackage_ShowFileList", misc::zero),
+    e!(UTIL_T, "DF_SwapVal", misc2::swap_short),
+    e!(LCD_T, "vMGetUcs2StringHeight", text::string_height),
+
+    e!(CTRL_T, "vmInputDummy", pubui::win_title_color),
     e!(SYS_T, "GetCoolBarFullPath", misc4::coolbar_full_path),
     e!(SYS_T, "VmSupportOpenCamera", misc4::zero),
     e!(SYS_T, "VmOpenCamera", misc4::zero),
     e!(SYS_T, "vmSysIsHaveNetWork", misc4::zero),
+    e!(SYS_T, "VmSysIsHaveNetWork", misc4::zero),
     e!(SYS_T, "vMIsSimReady", misc4::zero),
     e!(MEM_T, "getShareMemAlloced", misc4::zero),
     e!(AUD_T, "vMAudioPause", misc4::audio_pause),
@@ -641,7 +696,7 @@ pub static ENTRIES: &[Entry] = &[
     e!(AUD_T, "VmMp3ResumeByStream", misc4::audio_resume),
     e!(AUD_T, "VmMp3ResumeByFile", misc4::audio_resume),
     e!(AUD_T, "vMAudioPlayByData", misc4::audio_play_by_data),
-    e!(AUD_T, "vMAudioPlayWithDataPackage", misc3::audio_play),
+    e!(AUD_T, "vMAudioPlayWithDataPackage", misc3::audio_play_package),
 ];
 
 struct Index {
@@ -710,7 +765,20 @@ pub(crate) fn fill(uc: &mut Emu, addr: u32, v: u8, n: u32) {
     while left > 0 {
         let k = left.min(buf.len());
         uc.write(at, &buf[..k]);
-        at += k as u32;
+        at = at.wrapping_add(k as u32);
         left -= k;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_duplicate_entries() {
+        let mut seen = std::collections::HashSet::new();
+        for en in ENTRIES {
+            assert!(seen.insert((en.tag, en.name)), "重复登记：{:?} {}", en.tag, en.name);
+        }
     }
 }

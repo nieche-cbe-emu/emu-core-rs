@@ -31,10 +31,8 @@ fn img_h(uc: &mut Emu, img: u32, default: i32) -> i32 {
     }
 }
 
-fn softkeys(uc: &mut Emu, wide: bool, color: u16) {
+pub fn softkeys(uc: &mut Emu, wide: bool, img: u32, names: [u32; 3], color: u16) {
     let (w, h) = screen_wh(uc);
-    let img = uc.arg(0);
-    let names = [uc.arg(1), uc.arg(2), uc.arg(3)];
     let bar = img_h(uc, img, 27) & 0xFF;
     if img != 0 {
         draw_img(uc, img, 0, h - bar);
@@ -54,44 +52,51 @@ fn softkeys(uc: &mut Emu, wide: bool, color: u16) {
         };
         text::draw_bytes(uc, &s, x, y, color, 0);
     }
+}
+
+fn bar_api(uc: &mut Emu, wide: bool, color: u16) {
+    let names = [uc.arg(1), uc.arg(2), uc.arg(3)];
+    softkeys(uc, wide, uc.arg(0), names, color);
     uc.ret(0);
 }
 
 pub fn softkey_bar(uc: &mut Emu) {
-    softkeys(uc, false, 0);
+    bar_api(uc, false, 0);
 }
 
 pub fn softkey_bar_ex(uc: &mut Emu) {
     let c = uc.arg(4) as u16;
-    softkeys(uc, false, c);
+    bar_api(uc, false, c);
 }
 
 pub fn softkey_bar_ucs2(uc: &mut Emu) {
-    softkeys(uc, true, 0);
+    bar_api(uc, true, 0);
 }
 
 pub fn softkey_bar_ucs2_ex(uc: &mut Emu) {
     let c = uc.arg(4) as u16;
-    softkeys(uc, true, c);
+    bar_api(uc, true, c);
 }
 
-fn tp_press(uc: &mut Emu, wide: bool) {
-    let (w, h) = screen_wh(uc);
-    let img = uc.arg(0);
-    let bar = img_h(uc, img, 27) & 0xFF;
-    let s = label(uc, uc.arg(1), wide);
-    let (px, py) = (uc.arg(2) as i16 as i32, uc.arg(3) as i16 as i32);
-    if uc.arg(1) == 0 {
-        uc.ret(0);
-        return;
+pub fn softkey_hit(uc: &mut Emu, wide: bool, img: u32, s: u32, px: i32, py: i32, side: u32) -> bool {
+    if s == 0 {
+        return false;
     }
+    let (w, h) = screen_wh(uc);
+    let bar = img_h(uc, img, 27) & 0xFF;
+    let s = label(uc, s, wide);
     let sw = text::text_width(uc, &s) as i32;
-    let (x0, x1) = match uc.arg(4) & 0xFF {
+    let (x0, x1) = match side {
         0 => (0, sw + 10),
         1 => ((w - 10 - sw) / 2, (w - 10 - sw) / 2 + sw + 10),
         _ => (w - 11 - sw, w - 1),
     };
-    let hit = px >= x0 && px <= x1 && py >= h - 1 - bar && py <= h - 1;
+    px >= x0 && px <= x1 && py >= h - 1 - bar && py <= h - 1
+}
+
+fn tp_press(uc: &mut Emu, wide: bool) {
+    let (px, py) = (uc.arg(2) as i16 as i32, uc.arg(3) as i16 as i32);
+    let hit = softkey_hit(uc, wide, uc.arg(0), uc.arg(1), px, py, uc.arg(4) & 0xFF);
     uc.ret(u32::from(hit));
 }
 
@@ -103,10 +108,9 @@ pub fn tp_press_softkey_ucs2(uc: &mut Emu) {
     tp_press(uc, true);
 }
 
-fn title(uc: &mut Emu, wide: bool, color: u16) {
+pub fn title(uc: &mut Emu, wide: bool, img: u32, s: u32, color: u16) {
     let (w, _) = screen_wh(uc);
-    let img = uc.arg(0);
-    let s = label(uc, uc.arg(1), wide);
+    let s = label(uc, s, wide);
     let bar = img_h(uc, img, 30);
     if img != 0 {
         draw_img(uc, img, 0, 0);
@@ -117,38 +121,45 @@ fn title(uc: &mut Emu, wide: bool, color: u16) {
         let x = if sw >= w - 20 { 10 } else { (w - sw) / 2 };
         text::draw_bytes(uc, &s, x, (bar - fh) / 2, color, 0);
     }
+}
+
+fn title_api(uc: &mut Emu, wide: bool, color: u16) {
+    title(uc, wide, uc.arg(0), uc.arg(1), color);
     uc.ret(0);
 }
 
 pub fn win_title(uc: &mut Emu) {
-    title(uc, false, 0);
+    title_api(uc, false, 0);
 }
 
 pub fn win_title_color(uc: &mut Emu) {
     let c = uc.arg(2) as u16;
-    title(uc, false, c);
+    title_api(uc, false, c);
 }
 
 pub fn win_title_ucs2(uc: &mut Emu) {
-    title(uc, true, 0);
+    title_api(uc, true, 0);
 }
 
 pub fn win_title_ucs2_color(uc: &mut Emu) {
     let c = uc.arg(2) as u16;
-    title(uc, true, c);
+    title_api(uc, true, c);
 }
 
 fn title_ex(uc: &mut Emu, wide: bool) {
-    let img = uc.arg(0);
-    let s = label(uc, uc.arg(1), wide);
     let (c, x, y) = (uc.arg(2) as u16, uc.arg(3) as i16 as i32, uc.arg(4) as i16 as i32);
+    title_at(uc, wide, uc.arg(0), uc.arg(1), c, x, y);
+    uc.ret(0);
+}
+
+pub fn title_at(uc: &mut Emu, wide: bool, img: u32, s: u32, c: u16, x: i32, y: i32) {
+    let s = label(uc, s, wide);
     if img != 0 {
         draw_img(uc, img, 0, 0);
     }
     if !s.is_empty() {
         text::draw_bytes(uc, &s, x, y, c, 0);
     }
-    uc.ret(0);
 }
 
 pub fn win_title_ex(uc: &mut Emu) {

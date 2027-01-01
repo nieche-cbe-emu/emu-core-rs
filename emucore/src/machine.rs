@@ -53,7 +53,8 @@ impl Watchdog {
                 while !q.load(SeqCst) {
                     std::thread::sleep(std::time::Duration::from_millis(50));
                     let t = d.load(SeqCst);
-                    if t != 0 && mono_ms() >= t && d.compare_exchange(t, 0, SeqCst, SeqCst).is_ok() {
+
+                    if t != 0 && mono_ms() >= t {
                         f.store(true, SeqCst);
                         unsafe {
                             uc_emu_stop(handle as *mut core::ffi::c_void);
@@ -63,10 +64,6 @@ impl Watchdog {
             })
             .ok();
         Watchdog { deadline, fired, quit, th }
-    }
-
-    fn arm(&self) {
-        self.arm_for(CALL_TIMEOUT_MS);
     }
 
     fn arm_for(&self, ms: u64) {
@@ -115,7 +112,10 @@ pub struct State {
 
     pub slots: Vec<Slot>,
     pub trap_hits: HashMap<u32, u64>,
-    pub null_calls: HashMap<u32, u64>,
+
+    pub null_calls: u32,
+
+    pub maps: Vec<(u64, u64)>,
 
     pub host_errors: HashMap<(String, String), u64>,
 
@@ -143,17 +143,12 @@ pub struct State {
     pub rt: crate::runtime::Rt,
 
     pub watchdog: Option<Watchdog>,
-}
 
-impl State {
-    pub fn where_(&self, a: u32) -> String {
-        for r in &self.regions {
-            if r.contains(a) {
-                return format!("{}+{:#x}", r.name, a - r.base);
-            }
-        }
-        format!("{a:#x}")
-    }
+    pub faults: Vec<(String, u64)>,
+
+    pub hung: HashMap<u32, u32>,
+
+    pub closing: bool,
 }
 
 pub trait Mach {
@@ -256,13 +251,21 @@ impl Mach for Emu<'_> {
         if a == 0 {
             return None;
         }
+
         let mut out = Vec::new();
+        let mut at = a;
+        let mut buf = [0u8; 64];
         while out.len() < maxlen {
-            let b = self.r8(a + out.len() as u32);
-            if b == 0 {
+            let n = (64 - (at as usize & 63)).min(maxlen - out.len());
+            if self.mem_read(at as u64, &mut buf[..n]).is_err() {
                 break;
             }
-            out.push(b);
+            if let Some(z) = buf[..n].iter().position(|&b| b == 0) {
+                out.extend_from_slice(&buf[..z]);
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+            at = at.wrapping_add(n as u32);
         }
         Some(out)
     }
@@ -278,15 +281,11 @@ impl Mach for Emu<'_> {
         if a == 0 {
             return Vec::new();
         }
-        let mut n = n;
-        if let Ok(regions) = self.mem_regions() {
-            for r in regions {
-                if (a as u64) >= r.begin && (a as u64) <= r.end {
-                    n = n.min((r.end - a as u64 + 1) as usize);
-                    break;
-                }
-            }
-        }
+        let a64 = a as u64;
+        let Some(&(_, end)) = self.get_data().maps.iter().find(|m| m.0 <= a64 && a64 <= m.1) else {
+            return Vec::new();
+        };
+        let mut n = (n.min(0x100_0000) as u64).min(end - a64 + 1) as usize;
         while n > 0 {
             if let Ok(v) = self.mem_read_as_vec(a as u64, n) {
                 return v;
@@ -309,7 +308,7 @@ impl Mach for Emu<'_> {
             return self.reg(i);
         }
         let sp = self.reg_read(RegisterARM::SP).unwrap_or(0) as u32;
-        self.r32(sp + (i - 4) * 4)
+        self.r32(sp.wrapping_add((i - 4) * 4))
     }
 
     fn lr(&self) -> u32 {
@@ -348,17 +347,19 @@ pub fn build(m: &cbelib::CbeModule) -> Result<Emu<'static>, String> {
         data: Bump::new(DATA_BASE, DATA_SIZE),
         slots: Vec::new(),
         trap_hits: HashMap::new(),
-        null_calls: HashMap::new(),
+        null_calls: 0,
+        maps: Vec::new(),
         host_errors: HashMap::new(),
         r9_live: p.rw_base,
         last_trap: -1,
         same_trap: 0,
-        log_calls: true,
+        log_calls: false,
         call_log_cap: CALL_LOG_CAP,
         call_log: VecDeque::new(),
         in_emu: false,
         resume_pc: None,
         exit_reason: None,
+        faults: Vec::new(),
         stopped: false,
         next_native: 0,
         semihost_out: Vec::new(),
@@ -367,6 +368,8 @@ pub fn build(m: &cbelib::CbeModule) -> Result<Emu<'static>, String> {
         auto_objs: HashMap::new(),
         rt: crate::runtime::Rt::new(),
         watchdog: None,
+        hung: HashMap::new(),
+        closing: false,
     };
 
     let mode = if le {
@@ -455,6 +458,11 @@ fn map_memory(uc: &mut Emu, m: &cbelib::CbeModule, p: &crate::mem::Placement) ->
 
 pub const FIXED_SYSCALL: u32 = 0x0400_3454;
 
+fn trace_env() -> (bool, bool) {
+    static E: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *E.get_or_init(|| (std::env::var("TRACEARGS").is_ok(), std::env::var("TRACERET").is_ok()))
+}
+
 fn install_hooks(uc: &mut Emu) -> Result<(), String> {
     let e = |x: unicorn_engine::uc_error| format!("{x:?}");
 
@@ -465,7 +473,6 @@ fn install_hooks(uc: &mut Emu) -> Result<(), String> {
             let idx = ((addr as u32 - TRAP_BASE) / 4) as usize;
             {
                 let d = uc.get_data_mut();
-                *d.trap_hits.entry(idx as u32).or_insert(0) += 1;
 
                 if d.last_trap == idx as i64 {
                     d.same_trap += 1;
@@ -475,6 +482,7 @@ fn install_hooks(uc: &mut Emu) -> Result<(), String> {
                 }
             }
             if uc.get_data().log_calls {
+                *uc.get_data_mut().trap_hits.entry(idx as u32).or_insert(0) += 1;
                 let name = uc
                     .get_data()
                     .slots
@@ -482,7 +490,7 @@ fn install_hooks(uc: &mut Emu) -> Result<(), String> {
                     .map(|s| s.name.clone())
                     .unwrap_or_else(|| format!("trap#{idx}"));
 
-                let line = if std::env::var("TRACEARGS").is_ok() {
+                let line = if trace_env().0 {
                     let a: Vec<String> = (0..4).map(|i| format!("{:#x}", uc.reg(i))).collect();
                     format!("{name} {}", a.join(" "))
                 } else {
@@ -515,7 +523,7 @@ fn install_hooks(uc: &mut Emu) -> Result<(), String> {
                 host_error(uc, idx, p.as_ref());
             }
 
-            if uc.get_data().log_calls && std::env::var("TRACERET").is_ok() {
+            if uc.get_data().log_calls && trace_env().1 {
                 let r = uc.reg(0);
                 if let Some(last) = uc.get_data_mut().call_log.back_mut() {
                     last.push_str(&format!(" -> {r:#x}"));
@@ -580,19 +588,17 @@ fn install_hooks(uc: &mut Emu) -> Result<(), String> {
         let lr = uc.lr();
         uc.setreg(0, 0);
         let d = uc.get_data_mut();
-        *d.null_calls.entry(lr & !1).or_insert(0) += 1;
+        d.null_calls += 1;
         d.resume_pc = Some(lr);
         let _ = uc.emu_stop();
     })
     .map_err(e)?;
 
-    let mut regions: Vec<(u64, u64)> = uc
-        .mem_regions()
-        .map_err(e)?
-        .iter()
-        .map(|r| (r.begin, r.end))
-        .collect();
+    let all = uc.mem_regions().map_err(e)?;
+    let fixed: Vec<(u64, u64)> = all.iter().filter(|r| r.perms & Prot::WRITE.0 == 0).map(|r| (r.begin, r.end)).collect();
+    let mut regions: Vec<(u64, u64)> = all.iter().map(|r| (r.begin, r.end)).collect();
     regions.sort();
+    uc.get_data_mut().maps = regions.clone();
     let mut gaps = Vec::new();
     let mut cur = 0u64;
     for (b, end) in regions {
@@ -603,8 +609,12 @@ fn install_hooks(uc: &mut Emu) -> Result<(), String> {
     }
     gaps.push((cur, u64::MAX));
     for (b, end) in gaps {
-        uc.add_mem_hook(HookType::MEM_UNMAPPED, b, end, on_unmapped)
+        uc.add_mem_hook(HookType::MEM_UNMAPPED, b, end, on_bad_access)
             .map_err(e)?;
+    }
+
+    for (b, end) in fixed {
+        uc.add_mem_hook(HookType::MEM_PROT, b, end, on_bad_access).map_err(e)?;
     }
 
     uc.add_insn_invalid_hook(|uc: &mut Emu| {
@@ -621,12 +631,12 @@ fn install_hooks(uc: &mut Emu) -> Result<(), String> {
     Ok(())
 }
 
-fn on_unmapped(uc: &mut Emu, t: MemType, addr: u64, size: usize, _v: i64) -> bool {
+fn on_bad_access(uc: &mut Emu, t: MemType, addr: u64, size: usize, _v: i64) -> bool {
     let pc = uc.pc();
     let lr = uc.lr();
     let d = uc.get_data_mut();
     if d.exit_reason.is_none() {
-        d.exit_reason = Some(format!("未映射{t:?} {addr:#x}+{size} pc={pc:#x} lr={lr:#x}"));
+        d.exit_reason = Some(format!("访问出错 {t:?} {addr:#x}+{size} pc={pc:#x} lr={lr:#x}"));
     }
     let _ = uc.emu_stop();
     false
@@ -696,7 +706,7 @@ pub fn new_table_ex(uc: &mut Emu, name: &str, nslots: u32, getters: bool) -> u32
     let addr = uc
         .get_data_mut()
         .data
-        .alloc(nslots * 4, name, true)
+        .alloc(nslots * 4, "table", true)
         .expect("宿主结构区耗尽");
     for k in 0..nslots {
         let p = new_trap(uc, &format!("{name}+{:#x}", k * 4), None);
@@ -745,7 +755,12 @@ pub fn call(uc: &mut Emu, addr: u32, args: &[u32]) -> u32 {
     for (i, &a) in args.iter().take(4).enumerate() {
         uc.setreg(i as u32, a);
     }
-    let _ = uc.reg_write(RegisterARM::SP, (STACK_BASE + STACK_SIZE - 0x1000) as u64);
+
+    let sp = STACK_BASE + STACK_SIZE - 0x1000;
+    for (i, &a) in args.iter().skip(4).enumerate() {
+        uc.w32(sp + 4 * i as u32, a);
+    }
+    let _ = uc.reg_write(RegisterARM::SP, sp as u64);
     let r9 = uc.get_data().r9_live;
     let _ = uc.reg_write(RegisterARM::R9, r9 as u64);
     let _ = uc.reg_write(RegisterARM::LR, (RETURN_MAGIC | 1) as u64);
@@ -759,10 +774,17 @@ pub fn call(uc: &mut Emu, addr: u32, args: &[u32]) -> u32 {
         d.exit_reason = None;
         d.in_emu = true;
         d.resume_pc = None;
+        d.null_calls = 0;
+
+        d.rt.co_frames.clear();
     }
-    let mut resumes = 0u32;
-    if let Some(w) = &uc.get_data().watchdog {
-        w.arm();
+    {
+        let d = uc.get_data();
+        if let Some(w) = &d.watchdog {
+
+            let n = if d.closing && !d.hung.is_empty() { 2 } else { d.hung.get(&addr).map_or(0, |&n| n.min(2)) };
+            w.arm_for(CALL_TIMEOUT_MS >> (2 * n));
+        }
     }
     loop {
         let r = uc.emu_start(start as u64, RETURN_MAGIC as u64, 0, 0);
@@ -782,8 +804,8 @@ pub fn call(uc: &mut Emu, addr: u32, args: &[u32]) -> u32 {
         }
         start = n;
         set_thumb(uc, start & 1 != 0);
-        resumes += 1;
-        if resumes > 20000 {
+
+        if uc.get_data().null_calls > 20000 {
             uc.get_data_mut().exit_reason = Some("空指针调用过多，放弃".into());
             break;
         }
@@ -795,14 +817,32 @@ pub fn call(uc: &mut Emu, addr: u32, args: &[u32]) -> u32 {
     if uc.get_data().exit_reason.is_none() && (uc.pc() & !1) != (RETURN_MAGIC & !1) {
 
         let pc = uc.pc();
-        uc.get_data_mut().exit_reason = Some(format!("单次调用超时 pc={pc:#x}"));
+        let d = uc.get_data_mut();
+        d.exit_reason = Some(format!("单次调用超时 pc={pc:#x}"));
+        *d.hung.entry(addr).or_insert(0) += 1;
+    } else if !uc.get_data().hung.is_empty() {
+        uc.get_data_mut().hung.remove(&addr);
     }
-    if uc.get_data().exit_reason.is_none() {
+    match uc.get_data().exit_reason.clone() {
 
-        let r9 = uc.reg(9);
-        uc.get_data_mut().r9_live = r9;
+        None => {
+            let r9 = uc.reg(9);
+            uc.get_data_mut().r9_live = r9;
+        }
+        Some(why) => record_fault(uc.get_data_mut(), addr, why),
     }
     uc.reg(0)
+}
+
+fn record_fault(d: &mut State, addr: u32, why: String) {
+    const KINDS: usize = 64;
+    let why = format!("调用 {addr:#x}：{why}");
+    if let Some(f) = d.faults.iter_mut().find(|f| f.0 == why) {
+        f.1 += 1;
+    } else if d.faults.len() < KINDS {
+        d.rt.logs.push(format!("[模块出错] {why}"));
+        d.faults.push((why, 1));
+    }
 }
 
 fn set_thumb(uc: &mut Emu, thumb: bool) {
@@ -832,7 +872,7 @@ pub fn selftest() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -850,7 +890,49 @@ mod tests {
         assert!((150..1500).contains(&dt), "停机用了 {dt}ms");
     }
 
-    fn blank_module() -> cbelib::CbeModule {
+    #[test]
+    fn hung_functions_get_less_time() {
+        let mut uc = build(&blank_module()).unwrap();
+        let (stuck, fine) = (HEAP_BASE, HEAP_BASE + 4);
+        uc.w32(stuck, 0xeaff_fffe);
+        uc.w32(fine, 0xe12f_ff1e);
+        uc.get_data_mut().hung.extend([(stuck, 2), (fine, 1)]);
+        let t0 = std::time::Instant::now();
+        call(&mut uc, stuck, &[]);
+        assert!(t0.elapsed().as_millis() < 2000);
+        assert!(uc.get_data().exit_reason.as_deref().is_some_and(|r| r.contains("超时")));
+        call(&mut uc, fine, &[]);
+        assert!(uc.get_data().exit_reason.is_none());
+        assert_eq!(uc.get_data().hung, HashMap::from([(stuck, 3)]));
+    }
+
+    pub(crate) fn blank_machine() -> Emu<'static> {
+
+        static HOME: std::sync::Once = std::sync::Once::new();
+        HOME.call_once(|| std::env::set_var("NIECHE_HOME", std::env::temp_dir().join("nieche-test")));
+        let m = blank_module();
+        let mut uc = build(&m).expect("搭机器");
+        crate::runtime::setup(&mut uc, &m);
+        uc
+    }
+
+    pub(crate) fn words(uc: &mut Emu, v: &[u32]) -> u32 {
+        let p = uc.get_data_mut().heap.alloc(4 * v.len().max(1) as u32, "test", false).unwrap();
+        for (i, &x) in v.iter().enumerate() {
+            uc.w32(p + 4 * i as u32, x);
+        }
+        p
+    }
+
+    pub(crate) fn note(uc: &mut Emu, s: String) {
+        uc.get_data_mut().rt.logs.push(s);
+    }
+
+    pub(crate) fn heard(uc: &mut Emu) -> Vec<String> {
+        std::mem::take(&mut uc.get_data_mut().rt.logs)
+    }
+
+    pub(crate) fn blank_module() -> cbelib::CbeModule {
         cbelib::CbeModule {
             path: String::new(),
             raw: Vec::new(),
