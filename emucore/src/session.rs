@@ -123,6 +123,8 @@ pub struct Session {
     booted: bool,
 
     pub cheat: crate::cheat::Cheat,
+
+    mods: crate::mods::Mods,
 }
 
 fn now_secs() -> f64 {
@@ -157,6 +159,7 @@ impl Session {
             alive: true,
             booted: false,
             cheat: crate::cheat::Cheat::default(),
+            mods: crate::mods::Mods::default(),
         }
     }
 
@@ -361,6 +364,7 @@ impl Session {
         self.apply_input(now);
         let events = self.input_events();
         self.cheat.apply_locks(&mut self.uc);
+        self.mods.tick(&mut self.uc);
 
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             runtime::frame(&mut self.uc, &events);
@@ -431,6 +435,75 @@ impl Session {
         joined
     }
 
+    pub fn cheat_cmd(&mut self, line: &str) -> String {
+        let mut it = line.split_whitespace();
+        let op = it.next().unwrap_or("");
+        let id = if op == "set" { it.next().unwrap_or("") } else { "" };
+        let nums: Option<Vec<i64>> = it.map(|s| s.parse().ok()).collect();
+        let note = match nums.as_deref().map(|n| (op, n)) {
+            Some(("list", [])) => String::new(),
+            Some(("reset", [])) => {
+                self.cheat.reset();
+                String::new()
+            }
+            Some(("search", &[w, v])) => self.sized(w, v, |s, w| {
+                s.cheat.search(&s.uc, w, v);
+                true
+            }),
+            Some(("write", &[a, w, v])) => self.sized(w, v, |s, w| s.cheat_write(a as u32, w, v)),
+            Some(("lock", &[a, w, v])) => self.sized(w, v, |s, w| {
+                let ok = s.cheat_write(a as u32, w, v);
+                s.cheat.lock(a as u32, w, v, ok);
+                ok
+            }),
+            Some(("unlock", &[a])) => {
+                self.cheat.lock(a as u32, 0, 0, false);
+                String::new()
+            }
+            Some(("set", n)) => self.mods.set(&mut self.uc, id, n),
+            _ => "先输入一个整数".to_string(),
+        };
+        self.cheat_state(note)
+    }
+
+    fn sized(&mut self, w: i64, v: i64, f: impl FnOnce(&mut Self, u32) -> bool) -> String {
+        if !crate::cheat::fits(w as u32, v) {
+            format!("{v} 超出了 {w} 字节的范围")
+        } else if !f(self, w as u32) {
+            "这个地址写不进去".to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    fn cheat_state(&self, note: String) -> String {
+        const LIST_MAX: usize = 200;
+        let n = self.cheat.count();
+        let info = match n {
+            _ if !note.is_empty() => note,
+            None => "输入一个数值开始搜索。数值变化后（关掉修改器玩一会儿）再输新值筛选。".to_string(),
+            Some(0) => "没有找到。换个宽度试试，或点「重新开始」。".to_string(),
+            Some(n) if n > LIST_MAX => format!("找到 {n} 个，太多了。回游戏让这个数值变一变，再输新值筛选。"),
+            Some(n) => format!("找到 {n} 个。点一个可以修改或锁定。"),
+        };
+        let hits = match n {
+            Some(n) if n <= LIST_MAX => self.cheat_results(n),
+            _ => Vec::new(),
+        };
+        let hits: Vec<String> = hits.iter().map(|(a, v)| format!("[{a},{v}]")).collect();
+        let locks: Vec<String> = self.cheat.locks.iter().map(|(a, (w, v))| format!("[{a},{w},{v}]")).collect();
+        let mods: Vec<String> = self.mods.items(&self.uc).iter().map(|i| i.to_json()).collect();
+        format!(
+            "{{\"width\":{},\"count\":{},\"info\":{},\"hits\":[{}],\"locks\":[{}],\"mods\":[{}]}}",
+            self.cheat.width(),
+            n.map_or(-1, |n| n as i64),
+            json_str(&info),
+            hits.join(","),
+            locks.join(","),
+            mods.join(",")
+        )
+    }
+
     pub fn cheat_search(&mut self, width: u32, value: i64) -> u32 {
         self.cheat.search(&self.uc, width, value)
     }
@@ -493,6 +566,56 @@ mod tests {
         s.set_keys(mask);
         s.apply_input(now);
         s.input_events()
+    }
+
+    #[test]
+    fn cheat_panel_round_trip() {
+        let mut s = blank();
+        let a = words(&mut s.uc, &[777, 777, 5]);
+        let part = |j: &str, from: &str, to: &str| {
+            let i = j.find(from).expect(from) + from.len();
+            j[i..i + j[i..].find(to).unwrap()].to_string()
+        };
+        let info = |j: &str| part(j, "\"info\":\"", "\"");
+        let hits = |j: &str| part(j, "\"hits\":[", "],\"locks\"");
+
+        let j = s.cheat_cmd("list");
+        assert!(j.starts_with("{\"width\":0,\"count\":-1,\"info\":\"输入一个数值开始搜索。"), "{j}");
+        assert!(j.ends_with("\"hits\":[],\"locks\":[],\"mods\":[]}"), "{j}");
+
+        let j = s.cheat_cmd("search 4 777");
+        assert_eq!(hits(&j), format!("[{a},777],[{},777]", a + 4));
+        assert!(j.contains("\"width\":4,\"count\":2,") && info(&j).starts_with("找到 2 个。"));
+        s.uc.w32(a + 4, 778);
+        assert_eq!(hits(&s.cheat_cmd("search 4 778")), format!("[{},778]", a + 4));
+
+        let j = s.cheat_cmd(&format!("lock {} 4 -2", a + 4));
+        assert!(j.contains(&format!("\"hits\":[[{},4294967294]],\"locks\":[[{},4,-2]]", a + 4, a + 4)), "{j}");
+        s.uc.w32(a + 4, 1);
+        s.step_at(0.0);
+        assert_eq!(s.uc.r32(a + 4), -2i32 as u32);
+        assert!(s.cheat_cmd(&format!("unlock {}", a + 4)).contains("\"locks\":[]"));
+        s.cheat_cmd(&format!("write {} 4 9", a + 4));
+        s.step_at(0.1);
+        assert_eq!(s.uc.r32(a + 4), 9);
+
+        for bad in ["search 4 ", "search 4 abc", "search 4 1 2", "search 4 1.5", "write x 4 1", "", "unlock", "unlock y"] {
+            let j = s.cheat_cmd(bad);
+            assert_eq!(info(&j), "先输入一个整数", "{bad}");
+            assert!(j.contains("\"count\":1,"), "{bad} {j}");
+        }
+        assert_eq!(info(&s.cheat_cmd("search 1 256")), "256 超出了 1 字节的范围");
+        assert_eq!(info(&s.cheat_cmd(&format!("lock {a} 2 -32769"))), "-32769 超出了 2 字节的范围");
+        let j = s.cheat_cmd("lock 3735879680 4 1");
+        assert!(info(&j) == "这个地址写不进去" && j.contains("\"locks\":[]"), "{j}");
+        assert_eq!(info(&s.cheat_cmd("set points 5")), "这个游戏没有这一项");
+        assert_eq!(s.uc.r32(a), 777);
+
+        assert!(info(&s.cheat_cmd("search 4 123456789")).starts_with("没有找到。"));
+        assert!(s.cheat_cmd("reset").contains("\"count\":-1,"));
+
+        let j = s.cheat_cmd("search 1 0");
+        assert!(info(&j).contains("太多了") && hits(&j).is_empty(), "{j}");
     }
 
     #[test]

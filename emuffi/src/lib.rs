@@ -6,6 +6,8 @@ use emucore::session::{Session as Inner, Touch};
 
 pub struct Session {
     inner: Inner,
+
+    reply: String,
 }
 
 impl Session {
@@ -36,7 +38,7 @@ pub unsafe extern "C" fn nieche_open(path: *const c_char) -> *mut Session {
         let p = to_str(path)?;
         let mut inner = Inner::open(p).ok()?;
         inner.use_wall_clock();
-        Some(Box::into_raw(Box::new(Session { inner })))
+        Some(Box::into_raw(Box::new(Session { inner, reply: String::new() })))
     }));
     match r {
         Ok(Some(p)) => p,
@@ -206,6 +208,18 @@ pub extern "C" fn nieche_selftest() -> i32 {
 #[no_mangle]
 pub extern "C" fn nieche_abi_version() -> u32 {
     2
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nieche_cheat_cmd(s: *mut Session, cmd: *const c_char, out: *mut u8, cap: usize) -> usize {
+    if s.is_null() {
+        return 0;
+    }
+    let s = &mut *s;
+    if let Some(c) = to_str(cmd) {
+        s.reply = catch_unwind(AssertUnwindSafe(|| s.inner.cheat_cmd(c))).unwrap_or_default();
+    }
+    emit(s.reply.as_bytes(), out, cap)
 }
 
 #[no_mangle]

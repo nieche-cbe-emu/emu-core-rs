@@ -47,6 +47,8 @@ size_t nieche_take_events(NiecheSession *s, uint8_t *out, size_t cap);
 
 size_t nieche_take_logs(NiecheSession *s, uint8_t *out, size_t cap);
 
+size_t   nieche_cheat_cmd(NiecheSession *s, const char *cmd, uint8_t *out, size_t cap);
+
 uint32_t nieche_cheat_search(NiecheSession *s, uint32_t width, int64_t value);
 
 void     nieche_cheat_reset(NiecheSession *s);

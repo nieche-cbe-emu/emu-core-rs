@@ -22,6 +22,8 @@ enum Cmd {
     Soft(String),
     Fps(u32),
     Input(Option<String>),
+    Cheat(String),
+    Pause(bool),
     Quit,
 }
 
@@ -58,6 +60,12 @@ fn unquote(v: &str) -> Option<String> {
 fn parse(line: &str) -> Option<Cmd> {
     if let Some(v) = field(line, "input") {
         return Some(Cmd::Input(unquote(v)));
+    }
+    if let Some(v) = field(line, "cheat") {
+        return unquote(v).map(Cmd::Cheat);
+    }
+    if let Some(v) = field(line, "pause") {
+        return Some(Cmd::Pause(v.starts_with("true")));
     }
     if let Some(v) = field(line, "quit") {
         if v.starts_with("true") {
@@ -114,6 +122,10 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let vclock = args.iter().any(|a| a == "--vclock");
+    if !vclock {
+        sess.use_wall_clock();
+    }
     sess.boot();
     let _ = emit(
         b"LOG0",
@@ -137,9 +149,9 @@ fn main() {
         let _ = tx.send(Cmd::Quit);
     });
 
-    let vclock = args.iter().any(|a| a == "--vclock");
     let mut fps = fps0.clamp(1, 240);
     let mut running = true;
+    let mut paused = false;
     let mut next = Instant::now();
     while running {
 
@@ -153,10 +165,21 @@ fn main() {
                 Cmd::Input(t) => {
                     sess.input_reply(t.as_deref());
                 }
+                Cmd::Cheat(c) => {
+                    if emit(b"CHT0", sess.cheat_cmd(&c).as_bytes(), &[]).is_err() {
+                        running = false;
+                    }
+                }
+                Cmd::Pause(on) => paused = on,
             }
         }
         if !running {
             break;
+        }
+        if paused {
+            std::thread::sleep(Duration::from_millis(10));
+            next = Instant::now();
+            continue;
         }
         let px = if vclock {
             let t = sess.frame_no as f64 / fps as f64;

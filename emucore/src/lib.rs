@@ -7,6 +7,7 @@ pub mod font;
 pub mod gfx;
 pub mod machine;
 pub mod mem;
+pub mod mods;
 pub mod runtime;
 pub mod screens;
 pub mod session;

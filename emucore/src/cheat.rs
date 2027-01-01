@@ -16,6 +16,10 @@ fn valid(width: u32) -> bool {
     matches!(width, 1 | 2 | 4)
 }
 
+pub fn fits(width: u32, v: i64) -> bool {
+    valid(width) && (-(1i64 << (8 * width - 1))..1i64 << (8 * width)).contains(&v)
+}
+
 fn pack(uc: &Emu, width: u32, value: i64) -> Vec<u8> {
     let v = (value as u64) & ((1u64 << (8 * width)) - 1);
     let b = v.to_le_bytes();
@@ -39,6 +43,14 @@ impl Cheat {
     pub fn reset(&mut self) {
         self.width = 0;
         self.cands = None;
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn count(&self) -> Option<usize> {
+        self.cands.as_ref().map(Vec::len)
     }
 
     pub fn search(&mut self, uc: &Emu, width: u32, value: i64) -> u32 {

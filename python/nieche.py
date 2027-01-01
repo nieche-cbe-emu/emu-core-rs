@@ -86,6 +86,7 @@ def _bind(lib):
         ("nieche_name", [p, u8p, sz], sz),
         ("nieche_take_events", [p, u8p, sz], sz),
         ("nieche_take_logs", [p, u8p, sz], sz),
+        ("nieche_cheat_cmd", [p, c.c_char_p, u8p, sz], sz),
         ("nieche_cheat_search", [p, c.c_uint32, c.c_int64], c.c_uint32),
         ("nieche_cheat_reset", [p], None),
         ("nieche_cheat_results", [p, c.POINTER(c.c_uint32), sz], sz),
@@ -187,6 +188,13 @@ class NiecheSession:
 
     def take_logs(self):
         return self._take(self.lib.nieche_take_logs)
+
+    def cheat(self, cmd):
+
+        n = self.lib.nieche_cheat_cmd(self.h, cmd.encode(), None, 0)
+        buf = (ctypes.c_ubyte * n)()
+        self.lib.nieche_cheat_cmd(self.h, None, buf, n)
+        return json.loads(bytes(buf) or b"{}")
 
     def cheat_search(self, width, value):
 
