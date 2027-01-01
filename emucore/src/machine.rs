@@ -595,7 +595,7 @@ fn install_hooks(uc: &mut Emu) -> Result<(), String> {
     .map_err(e)?;
 
     let all = uc.mem_regions().map_err(e)?;
-    let fixed: Vec<(u64, u64)> = all.iter().filter(|r| r.perms & Prot::WRITE.0 == 0).map(|r| (r.begin, r.end)).collect();
+    let fixed: Vec<(u64, u64)> = all.iter().filter(|r| r.perms & Prot::WRITE.0 as u32 == 0).map(|r| (r.begin, r.end)).collect();
     let mut regions: Vec<(u64, u64)> = all.iter().map(|r| (r.begin, r.end)).collect();
     regions.sort();
     uc.get_data_mut().maps = regions.clone();
